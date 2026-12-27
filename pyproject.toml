@@ -1,0 +1,23 @@
+[build-system]
+requires = ["uv_build>=0.10,<0.15"]
+build-backend = "uv_build"
+
+[project]
+name = "githubgraph"
+version = "0.1.0"
+description = "Snapshot GitHub repository access in SQLite and compare permissions offline"
+requires-python = ">=3.10"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["github", "sqlite", "permissions", "cli"]
+
+[project.urls]
+Repository = "https://github.com/jrodeiro5/githubgraph"
+Issues = "https://github.com/jrodeiro5/githubgraph/issues"
+
+[project.scripts]
+githubgraph = "githubgraph:main"
+
+[tool.uv.build-backend]
+source-include = ["tests/*.py"]
