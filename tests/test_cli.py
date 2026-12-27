@@ -64,6 +64,9 @@ class GraphTest(unittest.TestCase):
         self.cli('scan')
         self.assertEqual(os.stat(self.db).st_mode & 0o077, 0)
 
+    def test_version(self):
+        self.assertRegex(self.cli('--version'), r'^githubgraph \d+\.\d+\.\d+')
+
     def test_unrelated_ruleset(self):
         self.protection = 'false'
         self.cli('scan')

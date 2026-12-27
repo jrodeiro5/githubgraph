@@ -57,4 +57,12 @@ uv run python -m unittest discover -s tests
 uv build
 ```
 
-Tests use synthetic GitHub responses. Derived from [Atlas Framework](https://github.com/jrodeiro5/atlas-framework), MIT.
+Tests use synthetic GitHub responses. To release, bump `version` in `pyproject.toml` and run the [Publish workflow](https://github.com/jrodeiro5/githubgraph/actions/workflows/publish.yml): it uploads to PyPI, then tags the commit and creates the GitHub release with the same files.
+
+## Links
+
+- [PyPI](https://pypi.org/project/githubgraph/) · [Releases](https://github.com/jrodeiro5/githubgraph/releases) · [Issues](https://github.com/jrodeiro5/githubgraph/issues)
+- [Contributing](https://github.com/jrodeiro5/githubgraph/blob/main/CONTRIBUTING.md) · [Security policy](https://github.com/jrodeiro5/githubgraph/security/policy)
+- [Atlas Framework](https://github.com/jrodeiro5/atlas-framework): GitHubGraph started as its `atlas github` command. Atlas maps your repositories, decisions and services for AI agents.
+
+MIT licensed.

@@ -9,6 +9,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+from importlib.metadata import version
 from pathlib import Path
 from urllib.parse import quote
 
@@ -368,6 +369,7 @@ def cmd_posture(args: argparse.Namespace) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(prog="githubgraph")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {version('githubgraph')}")
     ap.add_argument("--db", help=f"SQLite path (default: {DEFAULT_DB})")
     sub = ap.add_subparsers(dest="cmd", required=True)
 

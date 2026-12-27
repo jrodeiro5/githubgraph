@@ -17,4 +17,4 @@ githubgraph ...
 - OS:
 - Python version:
 - `gh --version`:
-- githubgraph version:
+- `githubgraph --version`:

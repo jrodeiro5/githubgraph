@@ -1,4 +1,4 @@
-name: Publish to PyPI
+name: Publish to PyPI and GitHub Releases
 on: workflow_dispatch
 permissions:
   contents: read
@@ -26,7 +26,9 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
-    environment: pypi
+    environment:
+      name: pypi
+      url: https://pypi.org/project/githubgraph/
     permissions:
       id-token: write
     steps:
@@ -35,3 +37,22 @@ jobs:
           name: distributions
           path: dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+  release:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist/
+      - name: Tag this commit and attach the published files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(basename dist/*.tar.gz .tar.gz)
+          version=${version#githubgraph-}
+          printf 'Install: `uv tool install githubgraph==%s` · [PyPI](https://pypi.org/project/githubgraph/%s/)\n' "$version" "$version" > notes.md
+          gh release create "v$version" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "GitHubGraph $version" --notes-file notes.md --generate-notes
