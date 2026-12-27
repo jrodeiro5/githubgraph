@@ -85,6 +85,7 @@ def db_path(arg: str | None) -> Path:
 
 
 def connect(path: Path) -> sqlite3.Connection:
+    os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))  # new databases are private to the user
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)

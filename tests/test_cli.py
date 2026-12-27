@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
@@ -57,6 +58,11 @@ class GraphTest(unittest.TestCase):
         self.assertIn('OWNS -> repo:team/project', self.cli('lose', 'team'))
         findings = json.loads(self.cli('audit', '--json', status=1))['findings']
         self.assertEqual({f['kind'] for f in findings}, {'third-party-write:write', 'code-scanning-open:107'})
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX permissions')
+    def test_database_is_private(self):
+        self.cli('scan')
+        self.assertEqual(os.stat(self.db).st_mode & 0o077, 0)
 
     def test_unrelated_ruleset(self):
         self.protection = 'false'
