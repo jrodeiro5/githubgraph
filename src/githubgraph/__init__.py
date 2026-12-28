@@ -1,4 +1,4 @@
-"""Local SQLite snapshots of GitHub ownership, access and security settings."""
+"""Local SQLite snapshots of GitHub access, security settings and repository dependencies."""
 from __future__ import annotations
 
 import argparse
@@ -22,6 +22,7 @@ query($endCursor: String) {
     repositories(first: 100, after: $endCursor, affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]) {
       pageInfo { hasNextPage endCursor }
       nodes {
+        id
         nameWithOwner
         owner { login }
         isPrivate
@@ -36,6 +37,36 @@ query($endCursor: String) {
   }
 }
 """
+
+# Root files read for dependencies, by the relation they prove.
+LINK_FILES = {
+    "renovate.json": "renovate", "renovate.json5": "renovate", ".github/renovate.json": "renovate",
+    ".github/renovate.json5": "renovate", ".renovaterc": "renovate", ".renovaterc.json": "renovate",
+    "action.yml": "action", "action.yaml": "action", ".gitmodules": "submodule", "package.json": "package",
+    "pyproject.toml": "package", "requirements.txt": "package", "Cargo.toml": "package", "go.mod": "package",
+}
+LINKS_QUERY = """
+query($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on Repository {
+      id
+      %s
+      workflows: object(expression: "HEAD:.github/workflows") {
+        ... on Tree { entries { name object { ... on Blob { text } } } }
+      }
+      pullRequests(last: 50) { nodes { author { __typename login } } }
+      defaultBranchRef { target { ... on Commit { history(first: 50) { nodes { author { user { login } } } } } } }
+    }
+  }
+}
+""" % "\n      ".join(f'f{i}: object(expression: "HEAD:{path}") {{ ... on Blob {{ text }} }}'
+                       for i, path in enumerate(LINK_FILES))
+REPO = r"([\w-]+/[\w.-]+)"
+USES = re.compile(r"^\s*(?:-\s+)?[\"']?uses[\"']?\s*:\s*[\"']?" + REPO, re.M)
+PRESET = re.compile(r"[\"'](?:github|local)>" + REPO)
+GIT_URL = re.compile(r"github\.com[/:]" + REPO)
+NPM_REPO = re.compile(r"^(?:github:)?" + REPO + r"(?:#.*)?$")
+GO_MODULE = re.compile(r"^\s*(?:require\s+)?github\.com/" + REPO + r"(?:/\S*)?\s+v(?!.*// indirect)", re.M)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -90,6 +121,9 @@ def connect(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
+    if "links" not in {row["name"] for row in conn.execute("PRAGMA table_info(snapshots)")}:
+        # 1 = every active repository was read for dependencies and people
+        conn.execute("ALTER TABLE snapshots ADD COLUMN links INTEGER NOT NULL DEFAULT 0")
     return conn
 
 
@@ -161,6 +195,51 @@ def branch_protected(repo: str, branch: str) -> bool | None:
     return None if rc else {"true": True, "false": False}.get(out.strip())
 
 
+def find_links(path: str, text: str) -> set[str]:
+    """Repositories that this file makes its own repository depend on."""
+    kind = LINK_FILES.get(path, "workflow")
+    if kind in ("workflow", "action"):
+        found = USES.findall(text)
+    elif kind == "renovate":
+        found = PRESET.findall(text)
+    elif path == "package.json":
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return set()
+        found = []
+        for key in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+            section = data.get(key) if isinstance(data, dict) else None
+            for spec in section.values() if isinstance(section, dict) else ():
+                match = isinstance(spec, str) and (GIT_URL.search(spec) or NPM_REPO.match(spec))
+                if match:
+                    found.append(match.group(1))
+    elif path == "go.mod":
+        found = GO_MODULE.findall(text)
+    else:
+        # Project metadata also links to GitHub: only count URLs that install something.
+        install = r"\burl\s*=" if kind == "submodule" else r"git\+|\bgit\s*="
+        found = [m.group(1) for line in text.splitlines()
+                 if not line.lstrip().startswith("#") and re.search(install, line)
+                 for m in GIT_URL.finditer(line)]
+    return {name.removesuffix(".git") for name in found}
+
+
+def fetch_links(repos: list[dict]) -> dict[str, dict]:
+    """Link data by repository ID. Repositories that could not be read are absent."""
+    found = {}
+    # ceiling: sequential, about 4 s per 10 repositories; parallel batches if accounts reach thousands
+    for i in range(0, len(repos), 10):
+        ids = [arg for r in repos[i:i + 10] for arg in ("-f", f"ids[]={r['id']}")]
+        try:
+            _, out, _ = run_gh(["api", "graphql", "-f", f"query={LINKS_QUERY}", *ids])
+            nodes = (json.loads(out).get("data") or {}).get("nodes") or []
+        except (ValueError, subprocess.TimeoutExpired):
+            continue
+        found.update((n["id"], n) for n in nodes if n and n.get("id"))
+    return found
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
     viewer, repos = fetch_repos_graphql()
     if args.limit < 0:
@@ -213,11 +292,45 @@ def cmd_scan(args: argparse.Namespace) -> int:
         posture.append((nwo, vis, is_archived, is_fork, default_branch, is_branch_protected,
                         sec_en, sec_tot, json.dumps(sec_map, sort_keys=True), cs_open, dep_open))
 
+    active = [r for r in repos if not r.get("isArchived") and not r.get("isFork")]
+    links = fetch_links(active)
+    unread = [r["nameWithOwner"] for r in active if r["id"] not in links]
+    if unread:
+        print(f"githubgraph: could not read dependencies of {len(unread)} repositories: {', '.join(unread)}", file=sys.stderr)
+    names = {r["nameWithOwner"].lower(): r["nameWithOwner"] for r in repos}
+    for r in active:
+        nwo, data = r["nameWithOwner"], links.get(r["id"]) or {}
+        files = [(path, (data.get(f"f{i}") or {}).get("text")) for i, path in enumerate(LINK_FILES)]
+        files += [(f".github/workflows/{e['name']}", (e.get("object") or {}).get("text"))
+                  for e in (data.get("workflows") or {}).get("entries") or [] if e["name"].endswith((".yml", ".yaml"))]
+        for path, text in files:
+            for name in sorted(find_links(path, text or "")):
+                target = names.setdefault(name.lower(), name)
+                if target != nwo:
+                    nodes.setdefault(f"repo:{target}", ("external", target, {}))
+                    edges.append((f"repo:{nwo}", "DEPENDS_ON", f"repo:{target}",
+                                  {"kind": LINK_FILES.get(path, "workflow"), "file": path}))
+        people = set()
+        for pr in (data.get("pullRequests") or {}).get("nodes") or []:
+            if pr.get("author"):
+                people.add(("OPENS_PRS", pr["author"]["login"], pr["author"].get("__typename") == "Bot"))
+        history = ((data.get("defaultBranchRef") or {}).get("target") or {}).get("history") or {}
+        for commit in history.get("nodes") or []:
+            user = (commit.get("author") or {}).get("user")
+            if user:
+                login = user["login"]
+                people.add(("COMMITS", login.removesuffix("[bot]"), login.endswith("[bot]")))
+        for rel, login, bot in sorted(people):
+            nodes.setdefault(f"account:{login}", ("account", login, {}))
+            if bot:
+                nodes[f"account:{login}"][2]["bot"] = True
+            edges.append((f"account:{login}", rel, f"repo:{nwo}", {}))
+
     # Do not hold a SQLite write lock while waiting for GitHub.
     conn = connect(db_path(args.db))
     taken_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    cur = conn.execute("INSERT INTO snapshots (taken_at, viewer, partial) VALUES (?, ?, ?)",
-                       (taken_at, viewer, partial))
+    cur = conn.execute("INSERT INTO snapshots (taken_at, viewer, partial, links) VALUES (?, ?, ?, ?)",
+                       (taken_at, viewer, partial, not unread))
     snap_id = cur.lastrowid
     conn.executemany("INSERT INTO repo_posture VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                      ((snap_id, *row) for row in posture))
@@ -236,7 +349,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
 
 def latest_snapshot(conn: sqlite3.Connection) -> sqlite3.Row | None:
-    return conn.execute("SELECT id, taken_at, viewer FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
+    return conn.execute("SELECT id, taken_at, viewer, links FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
@@ -291,7 +404,8 @@ def cmd_lose(args: argparse.Namespace) -> int:
         return 2
     target = args.account if args.account.startswith("account:") else f"account:{args.account}"
     rows = conn.execute(
-        "SELECT rel, dst, meta FROM edges WHERE snapshot_id = ? AND src = ? ORDER BY rel, dst",
+        "SELECT rel, dst, meta FROM edges WHERE snapshot_id = ? AND src = ?"
+        " AND rel IN ('OWNS', 'ACCESSES') ORDER BY rel, dst",
         (snap["id"], target),
     ).fetchall()
     if not rows:
@@ -307,7 +421,7 @@ def cmd_lose(args: argparse.Namespace) -> int:
 
 def cmd_diff(args: argparse.Namespace) -> int:
     conn = connect(db_path(args.db))
-    snaps = conn.execute("SELECT id, viewer, partial FROM snapshots ORDER BY id DESC LIMIT 2").fetchall()
+    snaps = conn.execute("SELECT id, viewer, partial, links FROM snapshots ORDER BY id DESC LIMIT 2").fetchall()
     if len(snaps) < 2:
         print("githubgraph diff: need at least 2 snapshots", file=sys.stderr)
         return 2
@@ -317,16 +431,107 @@ def cmd_diff(args: argparse.Namespace) -> int:
 
     def edges(sid):
         rows = conn.execute("SELECT src, rel, dst, meta FROM edges WHERE snapshot_id = ?", (sid,))
-        return {(src, rel, dst, json.loads(meta).get("permission", "")) for src, rel, dst, meta in rows}
+        found = set()
+        for src, rel, dst, meta in rows:
+            if snaps[0]["links"] and snaps[1]["links"] or rel in ("OWNS", "ACCESSES"):
+                meta = json.loads(meta)
+                found.add((src, rel, dst, meta.get("permission") or meta.get("file", "")))
+        return found
 
+    if not (snaps[0]["links"] and snaps[1]["links"]):
+        print("githubgraph diff: dependencies and people not compared; both snapshots need complete data", file=sys.stderr)
     old, new = edges(old_id), edges(new_id)
-    added, removed = new - old, old - new
+    # People come from a window of recent activity: leaving it is not a change.
+    added = new - old
+    removed = {e for e in old - new if e[1] not in ("COMMITS", "OPENS_PRS")}
     print(f"githubgraph diff: #{old_id} -> #{new_id} (+{len(added)} / -{len(removed)} edges)")
     for sign, changes in (("-", removed), ("+", added)):
         for src, rel, dst, permission in sorted(changes):
             extra = f" ({permission})" if permission else ""
             print(f"  {sign} {src} -[{rel}]-> {dst}{extra}")
     return int(bool(added or removed))
+
+
+def linked_snapshot(conn: sqlite3.Connection) -> sqlite3.Row:
+    snap = latest_snapshot(conn)
+    if not snap:
+        raise ValueError("no snapshots yet (run: githubgraph scan)")
+    if not snap["links"]:
+        print(f"githubgraph: snapshot #{snap['id']} has no complete dependency data; results may be missing", file=sys.stderr)
+    return snap
+
+
+def cmd_impact(args: argparse.Namespace) -> int:
+    conn = connect(db_path(args.db))
+    snap = linked_snapshot(conn)
+    node = conn.execute("SELECT label FROM nodes WHERE snapshot_id = ? AND id = ? COLLATE NOCASE",
+                        (snap["id"], f"repo:{args.repo}")).fetchone()
+    if not node:
+        print(f"githubgraph: not in snapshot #{snap['id']}: {args.repo}", file=sys.stderr)
+        return 1
+    users: dict[str, dict[str, list[str]]] = {}
+    for src, dst, meta in conn.execute(
+            "SELECT src, dst, meta FROM edges WHERE snapshot_id = ? AND rel = 'DEPENDS_ON' ORDER BY src, meta", (snap["id"],)):
+        users.setdefault(dst[5:], {}).setdefault(src[5:], []).append(json.loads(meta)["file"])
+    seen, level, found = {node["label"]}, [node["label"]], []
+    while level:
+        reached = []
+        for target in level:
+            for repo, files in users.get(target, {}).items():
+                if repo not in seen:
+                    seen.add(repo)
+                    reached.append(repo)
+                    found.append({"repo": repo, "through": target, "direct": target == node["label"], "files": files})
+        level = reached
+    if args.json:
+        print(json.dumps({"snapshot": snap["id"], "taken_at": snap["taken_at"], "complete": bool(snap["links"]),
+                          "repo": node["label"], "affected": found}, indent=2))
+        return 0
+    direct = sum(f["direct"] for f in found)
+    print(f"githubgraph impact {node['label']} (snapshot #{snap['id']}): {direct} direct, {len(found) - direct} indirect")
+    for f in found:
+        print(f"  {f['repo']} ({', '.join(f['files'])})" + ("" if f["direct"] else f" through {f['through']}"))
+    return 0
+
+
+def cmd_people(args: argparse.Namespace) -> int:
+    conn = connect(db_path(args.db))
+    snap = linked_snapshot(conn)
+    rows = conn.execute("""SELECT n.label, n.meta, SUM(e.rel = 'COMMITS') AS commits, SUM(e.rel = 'OPENS_PRS') AS prs,
+        GROUP_CONCAT(DISTINCT SUBSTR(e.dst, 6)) AS repos FROM edges e JOIN nodes n
+        ON n.snapshot_id = e.snapshot_id AND n.id = e.src WHERE e.snapshot_id = ? AND e.rel IN ('COMMITS', 'OPENS_PRS')
+        GROUP BY n.id ORDER BY COUNT(DISTINCT e.dst) DESC, n.label""", (snap["id"],)).fetchall()
+    print(f"githubgraph people (snapshot #{snap['id']}): last 50 commits and pull requests of each repository")
+    for title, bots in (("People", False), ("Bots", True)):
+        print(title)
+        for r in rows:
+            if bool(json.loads(r["meta"]).get("bot")) == bots:
+                repos = sorted(r["repos"].split(","))
+                more = f" and {len(repos) - 5} more" if len(repos) > 5 else ""
+                print(f"  {r['label']}: commits in {r['commits']}, pull requests in {r['prs']} ({', '.join(repos[:5])}{more})")
+    return 0
+
+
+def cmd_map(args: argparse.Namespace) -> int:
+    conn = connect(db_path(args.db))
+    snap = linked_snapshot(conn)
+    rows = conn.execute("""SELECT DISTINCT SUBSTR(e.src, 6), SUBSTR(e.dst, 6), json_extract(e.meta, '$.kind')
+        FROM edges e JOIN nodes n ON n.snapshot_id = e.snapshot_id AND n.id = e.dst
+        WHERE e.snapshot_id = ? AND e.rel = 'DEPENDS_ON' AND (n.kind = 'repo' OR ?) ORDER BY 2, 1, 3""",
+        (snap["id"], args.external)).fetchall()
+    ids: dict[str, str] = {}
+    print("graph LR")
+    for src, dst, kind in rows:
+        for name in (src, dst):
+            if name not in ids:
+                ids[name] = f"r{len(ids)}"
+                print(f'  {ids[name]}["{name}"]')
+        print(f"  {ids[src]} -->|{kind}| {ids[dst]}")
+    private = {r[0] for r in conn.execute(
+        "SELECT repo FROM repo_posture WHERE snapshot_id = ? AND visibility = 'private'", (snap["id"],))}
+    if private & ids.keys():
+        print(f"githubgraph map: names {len(private & ids.keys())} private repositories; check before sharing", file=sys.stderr)
+    return 0
 
 
 def cmd_posture(args: argparse.Namespace) -> int:
@@ -389,6 +594,18 @@ def main() -> int:
 
     p_diff = sub.add_parser("diff", help="Diff edges between the last two snapshots")
     p_diff.set_defaults(func=cmd_diff)
+
+    p_impact = sub.add_parser("impact", help="Repos affected if this repo or Action changes")
+    p_impact.add_argument("repo", metavar="OWNER/REPO")
+    p_impact.add_argument("--json", action="store_true")
+    p_impact.set_defaults(func=cmd_impact)
+
+    p_people = sub.add_parser("people", help="Who commits and opens pull requests in which repos")
+    p_people.set_defaults(func=cmd_people)
+
+    p_map = sub.add_parser("map", help="Dependency graph between repos as Mermaid")
+    p_map.add_argument("--external", action="store_true", help="Include repos outside the inventory, such as Actions")
+    p_map.set_defaults(func=cmd_map)
 
     p_pos = sub.add_parser("posture", help="Fast local posture lookup for a single owner/repo")
     p_pos.add_argument("repo")

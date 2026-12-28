@@ -12,9 +12,15 @@
   <img src="https://img.shields.io/badge/python-3.10%2B-1b2540" alt="Python 3.10+">
 </p>
 
-Which repositories can I still write to? Which permissions changed since yesterday? GitHubGraph records what the signed-in GitHub account can see, then answers those questions locally. It does not enumerate every collaborator or modify repository settings.
+Which repositories break if I change this one? Who works on them? Which permissions changed since yesterday? GitHubGraph records what the signed-in GitHub account can see, then answers those questions locally. It does not enumerate every collaborator or modify repository settings.
 
 ```console
+$ githubgraph impact team/ci-workflows
+githubgraph impact team/ci-workflows (snapshot #3): 2 direct, 1 indirect
+  team/api (.github/workflows/ci.yml)
+  team/ui-kit (.github/workflows/ci.yml, .github/workflows/release.yml)
+  team/web (package.json) through team/ui-kit
+
 $ githubgraph diff
 githubgraph diff: #2 -> #3 (+1 / -1 edges)
   - account:reader -[ACCESSES]-> repo:team/project (WRITE)
@@ -37,18 +43,38 @@ gh auth status
 | Command | Answers |
 |---|---|
 | `githubgraph scan` | Takes a snapshot of repositories and access |
+| `githubgraph impact OWNER/REPO [--json]` | What is affected if this repository or Action changes? |
+| `githubgraph people` | Who commits and opens pull requests where? Bots apart |
+| `githubgraph map [--external]` | How do repositories depend on each other? Prints [Mermaid](https://mermaid.js.org/) |
 | `githubgraph audit [--json]` | What needs attention in the latest snapshot? |
 | `githubgraph lose OWNER` | Which recorded access involves this account? |
 | `githubgraph diff` | What changed between the last two snapshots? |
 | `githubgraph posture OWNER/REPO [--json]` | How is this one repository set up? |
 
-`lose` lists recorded ownership and access edges, not a prediction of access inherited through teams. `diff` compares the last two complete, same-account snapshots, including permission changes. It refuses to compare if either of the last two is partial. `scan --limit N` limits records and follow-up checks, not the initial paginated inventory.
+### Dependencies and people
+
+`impact` follows references to other GitHub repositories, with the file that proves each one:
+
+- `uses:` in workflows and in a root `action.yml`
+- Renovate presets (`github>owner/repo`, `local>owner/repo`)
+- Git dependencies in the root `package.json`, `pyproject.toml`, `requirements.txt` and `Cargo.toml`
+- direct requirements in the root `go.mod`, and Git submodules
+
+It does not see packages installed from a registry by name, manifests in subfolders, or repositories that only talk through an API. No result means no reference was found, not that a change is safe.
+
+`people` covers the last 50 default-branch commits and the last 50 pull requests of each repository. Commits without a linked GitHub account are skipped. Sharing a person is not a dependency, so people never count in `impact`. A few automations use ordinary accounts and appear as people.
+
+Archived repositories and forks are not read for either. The scan makes one extra request per 10 repositories. `map` prints private repository names: check before sharing it.
+
+### Access and security
+
+`lose` lists recorded ownership and access edges, not a prediction of access inherited through teams. `diff` compares the last two complete, same-account snapshots, including permission, dependency and people changes. It reports new people, but not people who drop out of the recent activity window. It refuses to compare if either of the last two is partial. `scan --limit N` limits records and follow-up checks, not the initial paginated inventory.
 
 Use `scan --with-secure` with [gh-secure](https://github.com/GitHubSecurityLab/gh-secure) for security settings and open Code Scanning and Dependabot counts on active public repositories. Add `--all-secure` to include private ones. Access restrictions can leave fields unknown (`null`), not zero. A clean audit does not certify coverage. GitHub's protected flag covers the default branch, not every branch or every policy.
 
 Only `scan` uses the network. The SQLite file contains sensitive account names, private repository metadata and permissions. Keep it private. Default: `~/.local/share/githubgraph/graph.db`. Set `GITHUBGRAPH_DB` or use `githubgraph --db PATH scan` to isolate accounts and hosts. Use a new database for each host.
 
-Exit codes: 0 success, 1 audit warnings, access changes or missing repository, 2 invalid input or unavailable comparison.
+Exit codes: 0 success, 1 audit warnings, changes between snapshots or missing repository, 2 invalid input or unavailable comparison.
 
 ## Development
 

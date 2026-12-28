@@ -4,13 +4,13 @@ build-backend = "uv_build"
 
 [project]
 name = "githubgraph"
-version = "0.1.1"
-description = "Snapshot GitHub repository access in SQLite and compare permissions offline"
+version = "0.2.0"
+description = "See which GitHub repositories depend on each other, who works on them and who can access them"
 requires-python = ">=3.10"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-keywords = ["github", "sqlite", "permissions", "security", "audit", "cli"]
+keywords = ["github", "sqlite", "permissions", "security", "audit", "dependencies", "cli"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",
