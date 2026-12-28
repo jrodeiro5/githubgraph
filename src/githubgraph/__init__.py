@@ -347,6 +347,13 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if viewer:
         nodes[f"account:{viewer}"] = ("account", viewer, {"viewer": True})
 
+    def has_rules(r):
+        return bool(((r.get("branchProtectionRules") or {}).get("totalCount")) or (r.get("rulesets") or {}).get("totalCount"))
+
+    ruled = [r for r in repos if has_rules(r)]
+    protected = dict(zip([r["nameWithOwner"] for r in ruled], in_parallel(
+        lambda r: branch_protected(r["nameWithOwner"], (r.get("defaultBranchRef") or {}).get("name") or ""), ruled)))
+
     secure_checked = 0
     for r in repos:
         nwo = r["nameWithOwner"]
@@ -356,9 +363,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         is_fork = bool(r.get("isFork"))
         perm = r.get("viewerPermission") or "UNKNOWN"
         default_branch = ((r.get("defaultBranchRef") or {}).get("name")) or ""
-        bp_count = int(((r.get("branchProtectionRules") or {}).get("totalCount")) or 0)
-        has_rules = bp_count or (r.get("rulesets") or {}).get("totalCount")
-        is_branch_protected = branch_protected(nwo, default_branch) if has_rules else False
+        is_branch_protected = protected.get(nwo, False)
         vis = "private" if is_private else "public"
 
         nodes[f"account:{owner}"] = ("account", owner, {"viewer": owner == viewer})
