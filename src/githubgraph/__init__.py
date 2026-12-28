@@ -9,9 +9,12 @@ import re
 import sqlite3
 import subprocess
 import sys
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import version
+from itertools import combinations
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 DEFAULT_DB = "~/.local/share/githubgraph/graph.db"
 
@@ -28,6 +31,7 @@ query($endCursor: String) {
         isPrivate
         isArchived
         isFork
+        homepageUrl
         viewerPermission
         defaultBranchRef { name }
         branchProtectionRules(first: 1) { totalCount }
@@ -104,6 +108,13 @@ CREATE TABLE IF NOT EXISTS repo_posture (
   code_scanning_open INTEGER,
   dependabot_open INTEGER,
   PRIMARY KEY (snapshot_id, repo)
+);
+CREATE TABLE IF NOT EXISTS files (
+  snapshot_id INTEGER NOT NULL,
+  repo TEXT NOT NULL,
+  path TEXT NOT NULL,
+  sha TEXT NOT NULL,
+  PRIMARY KEY (snapshot_id, repo, path)
 );
 CREATE INDEX IF NOT EXISTS idx_edges_snap ON edges(snapshot_id, src, rel, dst);
 """
@@ -195,6 +206,9 @@ def branch_protected(repo: str, branch: str) -> bool | None:
     return None if rc else {"true": True, "false": False}.get(out.strip())
 
 
+BOILERPLATE = re.compile(r"(^|/)(LICEN[SC]E|COPYING|CODE_OF_CONDUCT)[^/]*$", re.I)
+
+
 def find_links(path: str, text: str) -> set[str]:
     """Repositories that this file makes its own repository depend on."""
     kind = LINK_FILES.get(path, "workflow")
@@ -227,16 +241,95 @@ def find_links(path: str, text: str) -> set[str]:
 
 def fetch_links(repos: list[dict]) -> dict[str, dict]:
     """Link data by repository ID. Repositories that could not be read are absent."""
+    batches = [[arg for r in repos[i:i + 10] for arg in ("-f", f"ids[]={r['id']}")] for i in range(0, len(repos), 10)]
+    pages = in_parallel(lambda ids: gh_json(["api", "graphql", "-f", f"query={LINKS_QUERY}", *ids]), batches)
+    return {n["id"]: n for page in pages for n in ((page or {}).get("data") or {}).get("nodes") or [] if n and n.get("id")}
+
+
+def gh_json(args: list[str]):
+    """Parsed output, or None. GraphQL can fail in part and still return data."""
+    try:
+        rc, out, _ = run_gh(args)
+        return json.loads(out) if rc == 0 or args[1] == "graphql" else None
+    except (ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def in_parallel(func, items: list) -> list:
+    with ThreadPoolExecutor(6) as pool:
+        return list(pool.map(func, items))
+
+
+def fetch_files(repo: dict) -> dict[str, str] | None:
+    """Git blob SHA by path. Equal SHAs mean equal content, so nothing is downloaded."""
+    if not repo.get("defaultBranchRef"):
+        return {}  # empty repository
+    tree = gh_json(["api", f"repos/{repo['nameWithOwner']}/git/trees/HEAD?recursive=1"])
+    if not tree or tree.get("truncated"):
+        return None
+    return {e["path"]: e["sha"] for e in tree["tree"]
+            if e["type"] == "blob" and e["mode"] != "120000" and e.get("size") and not BOILERPLATE.search(e["path"])}
+
+
+def copied_files(files: dict[str, dict[str, str]]) -> list[tuple[str, str, str]]:
+    """Files whose content, or whose path in a shared version, exists in another repository."""
+    owners: dict[str, set[str]] = {}
+    for repo, paths in files.items():
+        for sha in paths.values():
+            owners.setdefault(sha, set()).add(repo)
+    by_path = Counter((path, sha) for paths in files.values() for path, sha in paths.items())
+    families = {path for (path, _), count in by_path.items() if count > 1}
+    return [(repo, path, sha) for repo, paths in files.items() for path, sha in paths.items()
+            if len(owners[sha]) > 1 or path in families]
+
+
+def fetch_hooks(repo: dict) -> list[dict] | None:
+    if repo.get("viewerPermission") != "ADMIN":
+        return None
+    hooks = gh_json(["api", f"repos/{repo['nameWithOwner']}/hooks?per_page=100"])
+    if hooks is None:
+        return None
+    # Webhook URLs can carry tokens: keep the host only.
+    return [{"host": urlsplit((h.get("config") or {}).get("url") or "").hostname, "active": h.get("active"),
+             "status": (h.get("last_response") or {}).get("code")} for h in hooks]
+
+
+def fetch_mentions(owners: list[str]) -> list[tuple[str, str, str]] | None:
+    """(repository, file, mentioned repository) from GitHub code search."""
+    found = set()
+    # ceiling: 4 owners, as code search allows 10 requests per minute and 256 characters per query
+    owners = owners[:4]
+    scope = " ".join(f"user:{o}" for o in owners)
+    for owner in owners:
+        for page in range(1, 11):
+            data = gh_json(["api", "-X", "GET", "search/code", "-H", "Accept: application/vnd.github.text-match+json",
+                            "-f", f'q="github.com/{owner}" {scope}', "-F", "per_page=100", "-F", f"page={page}"])
+            if data is None:
+                return None
+            for item in data["items"]:
+                text = "\n".join(m.get("fragment") or "" for m in item.get("text_matches") or [])
+                for name in re.findall(r"github\.com[/:](" + re.escape(owner) + r"/[\w.-]*\w)", text, re.I):
+                    found.add((item["repository"]["full_name"], item["path"], name.removesuffix(".git")))
+            if len(data["items"]) < 100:
+                break
+    return sorted(found)
+
+
+def resolve_repos(names: list[str]) -> dict[str, dict]:
+    """Current name and state of repositories outside the inventory. Unknown ones are absent."""
     found = {}
-    # ceiling: sequential, about 4 s per 10 repositories; parallel batches if accounts reach thousands
-    for i in range(0, len(repos), 10):
-        ids = [arg for r in repos[i:i + 10] for arg in ("-f", f"ids[]={r['id']}")]
-        try:
-            _, out, _ = run_gh(["api", "graphql", "-f", f"query={LINKS_QUERY}", *ids])
-            nodes = (json.loads(out).get("data") or {}).get("nodes") or []
-        except (ValueError, subprocess.TimeoutExpired):
-            continue
-        found.update((n["id"], n) for n in nodes if n and n.get("id"))
+    for i in range(0, len(names), 50):
+        batch = names[i:i + 50]
+        fields = " ".join('r%d: repository(owner: "%s", name: "%s") { nameWithOwner isArchived }' % (n, *name.split("/"))
+                          for n, name in enumerate(batch))
+        page = gh_json(["api", "graphql", "-f", "query={ " + fields + " }"]) or {}
+        gone = {e["path"][0] for e in page.get("errors") or [] if e.get("type") == "NOT_FOUND" and e.get("path")}
+        for n, name in enumerate(batch):
+            node = (page.get("data") or {}).get(f"r{n}")
+            if node:
+                found[name] = {"name": node["nameWithOwner"], "archived": node["isArchived"]}
+            elif f"r{n}" in gone:
+                found[name] = {"name": name, "missing": True}
     return found
 
 
@@ -298,6 +391,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if unread:
         print(f"githubgraph: could not read dependencies of {len(unread)} repositories: {', '.join(unread)}", file=sys.stderr)
     names = {r["nameWithOwner"].lower(): r["nameWithOwner"] for r in repos}
+    refs = []
     for r in active:
         nwo, data = r["nameWithOwner"], links.get(r["id"]) or {}
         files = [(path, (data.get(f"f{i}") or {}).get("text")) for i, path in enumerate(LINK_FILES)]
@@ -305,11 +399,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
                   for e in (data.get("workflows") or {}).get("entries") or [] if e["name"].endswith((".yml", ".yaml"))]
         for path, text in files:
             for name in sorted(find_links(path, text or "")):
-                target = names.setdefault(name.lower(), name)
-                if target != nwo:
-                    nodes.setdefault(f"repo:{target}", ("external", target, {}))
-                    edges.append((f"repo:{nwo}", "DEPENDS_ON", f"repo:{target}",
-                                  {"kind": LINK_FILES.get(path, "workflow"), "file": path}))
+                refs.append((nwo, "DEPENDS_ON", name, {"kind": LINK_FILES.get(path, "workflow"), "file": path}))
         people = set()
         for pr in (data.get("pullRequests") or {}).get("nodes") or []:
             if pr.get("author"):
@@ -325,6 +415,39 @@ def cmd_scan(args: argparse.Namespace) -> int:
             if bot:
                 nodes[f"account:{login}"][2]["bot"] = True
             edges.append((f"account:{login}", rel, f"repo:{nwo}", {}))
+
+    owners = Counter([viewer] + [r["nameWithOwner"].split("/")[0] for r in active])
+    mentions = fetch_mentions(sorted(owners, key=lambda o: (o != viewer, -owners[o])))
+    if mentions is None:
+        print("githubgraph: code search failed; mentions of other repositories not recorded", file=sys.stderr)
+    scanned = {r["nameWithOwner"] for r in active}
+    refs += [(repo, "MENTIONS", name, {"file": path}) for repo, path, name in mentions or [] if repo in scanned]
+    known = resolve_repos(sorted({name.lower() for _, _, name, _ in refs} - names.keys()))
+    for repo, rel, name, meta in refs:
+        state = known.get(name.lower(), {})
+        current = names.get(name.lower()) or state.get("name", name)
+        if current.lower() != name.lower():
+            meta["as"] = name  # renamed or transferred
+        target = names.setdefault(current.lower(), name if state.get("missing") else current)
+        if target != repo or "as" in meta:
+            nodes.setdefault(f"repo:{target}", ("external", target, {k: v for k, v in state.items() if k != "name"}))
+            edges.append((f"repo:{repo}", rel, f"repo:{target}", meta))
+
+    files = {}
+    for r, paths, hooks in zip(active, in_parallel(fetch_files, active), in_parallel(fetch_hooks, active)):
+        nwo = r["nameWithOwner"]
+        read = nodes[f"repo:{nwo}"][2]["read"] = []
+        if paths is not None:
+            files[nwo] = paths
+            read.append("files")
+        if hooks is not None:
+            read.append("webhooks")
+        home = urlsplit(r.get("homepageUrl") or "").hostname
+        for rel, host, meta in [("HOMEPAGE", home, {})] + [("NOTIFIES", h.pop("host"), h) for h in hooks or []]:
+            if host:
+                nodes[f"host:{host}"] = ("host", host, {})
+                edges.append((f"repo:{nwo}", rel, f"host:{host}", meta))
+    copied = copied_files(files)
 
     # Do not hold a SQLite write lock while waiting for GitHub.
     conn = connect(db_path(args.db))
@@ -343,6 +466,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         "INSERT INTO edges (snapshot_id, src, rel, dst, meta) VALUES (?, ?, ?, ?, ?)",
         [(snap_id, src, rel, dst, json.dumps(meta, sort_keys=True)) for src, rel, dst, meta in edges],
     )
+    conn.executemany("INSERT INTO files VALUES (?, ?, ?, ?)", ((snap_id, *row) for row in copied))
     conn.commit()
     print(f"githubgraph: snapshot #{snap_id} ({taken_at}) — viewer={viewer} repos={len(repos)} nodes={len(nodes)} edges={len(edges)} gh-secure={secure_checked}")
     return 0
@@ -429,10 +553,18 @@ def cmd_diff(args: argparse.Namespace) -> int:
         raise ValueError("diff requires two complete snapshots from the same account")
     new_id, old_id = snaps[0]["id"], snaps[1]["id"]
 
+    def readable(sid):
+        rows = conn.execute("SELECT id, meta FROM nodes WHERE snapshot_id = ? AND kind = 'repo'", (sid,))
+        return {nid for nid, meta in rows if "webhooks" in json.loads(meta).get("read", ())}
+
+    webhooks = readable(old_id) & readable(new_id)
+
     def edges(sid):
         rows = conn.execute("SELECT src, rel, dst, meta FROM edges WHERE snapshot_id = ?", (sid,))
         found = set()
         for src, rel, dst, meta in rows:
+            if rel in ("MENTIONS", "HOMEPAGE") or rel == "NOTIFIES" and src not in webhooks:
+                continue
             if snaps[0]["links"] and snaps[1]["links"] or rel in ("OWNS", "ACCESSES"):
                 meta = json.loads(meta)
                 found.add((src, rel, dst, meta.get("permission") or meta.get("file", "")))
@@ -494,6 +626,96 @@ def cmd_impact(args: argparse.Namespace) -> int:
     return 0
 
 
+def warn_unread(conn: sqlite3.Connection, snap: sqlite3.Row, what: str) -> None:
+    rows = conn.execute("""SELECT n.label, n.meta FROM nodes n JOIN repo_posture p ON p.snapshot_id = n.snapshot_id
+        AND p.repo = n.label WHERE n.snapshot_id = ? AND NOT p.archived AND NOT p.fork ORDER BY 1""", (snap["id"],))
+    unread = [label for label, meta in rows if what not in json.loads(meta).get("read", ())]
+    if unread:
+        print(f"githubgraph: {what} not read in {len(unread)} repositories: {short(unread)}", file=sys.stderr)
+
+
+def short(names, limit: int = 5) -> str:
+    names = sorted(names)
+    return ", ".join(names[:limit]) + (f" and {len(names) - limit} more" if len(names) > limit else "")
+
+
+def cmd_copies(args: argparse.Namespace) -> int:
+    conn = connect(db_path(args.db))
+    snap = linked_snapshot(conn)
+    warn_unread(conn, snap, "files")
+    by_sha: dict[str, set[str]] = {}
+    by_path: dict[str, dict[str, set[str]]] = {}
+    rows = conn.execute("SELECT repo, path, sha FROM files WHERE snapshot_id = ? ORDER BY path, repo", (snap["id"],)).fetchall()
+    for repo, path, sha in rows:
+        by_sha.setdefault(sha, set()).add(repo)
+        by_path.setdefault(path, {}).setdefault(sha, set()).add(repo)
+    if args.repo:
+        repo = conn.execute("SELECT repo FROM repo_posture WHERE snapshot_id = ? AND repo = ? COLLATE NOCASE",
+                            (snap["id"], args.repo)).fetchone()
+        if not repo:
+            print(f"githubgraph: repo not in snapshot #{snap['id']}: {args.repo}", file=sys.stderr)
+            return 1
+        repo = repo[0]
+        print(f"githubgraph copies {repo} (snapshot #{snap['id']})")
+        for path, sha in ((r["path"], r["sha"]) for r in rows if r["repo"] == repo):
+            same = by_sha[sha] - {repo}
+            other = set().union(*by_path[path].values()) - same - {repo}
+            parts = [f"same in {short(same)}"] if same else []
+            parts += [f"different in {short(other)}"] if other else []
+            print(f"  {path}: {'; '.join(parts)}")
+        return 0
+    pairs = Counter(pair for repos in by_sha.values() for pair in combinations(sorted(repos), 2))
+    print(f"githubgraph copies (snapshot #{snap['id']})\nRepositories sharing most identical files")
+    for (a, b), count in sorted(pairs.items(), key=lambda p: (-p[1], p[0]))[:15]:
+        print(f"  {count} {a} = {b}")
+    print("Shared files with several versions")
+    drift = [(sum(map(len, v.values())), len(v), max(map(len, v.values())), path) for path, v in by_path.items() if len(v) > 1]
+    for total, versions, common, path in sorted(drift, key=lambda d: (-d[0], d[3]))[:15]:
+        print(f"  {path}: {total} repositories, {versions} versions, the most common in {common}")
+    return 0
+
+
+def cmd_hosts(args: argparse.Namespace) -> int:
+    conn = connect(db_path(args.db))
+    snap = linked_snapshot(conn)
+    warn_unread(conn, snap, "webhooks")
+    hosts: dict[str, dict[str, set[str]]] = {}
+    for src, rel, dst, meta in conn.execute("SELECT src, rel, dst, meta FROM edges WHERE snapshot_id = ?"
+                                            " AND rel IN ('NOTIFIES', 'HOMEPAGE')", (snap["id"],)):
+        name, meta = src[5:], json.loads(meta)
+        if rel == "NOTIFIES":
+            status = meta["status"]
+            note = "inactive" if not meta["active"] else "never delivered" if not status else f"last delivery {status}"
+            name += "" if note.startswith("last delivery 2") else f" ({note})"
+        hosts.setdefault(dst[5:], {}).setdefault(rel, set()).add(name)
+    print(f"githubgraph hosts (snapshot #{snap['id']}): {len(hosts)}")
+    for host, rels in sorted(hosts.items(), key=lambda h: (-sum(map(len, h[1].values())), h[0])):
+        print(f"  {host}")
+        for rel, title in (("NOTIFIES", "webhooks from"), ("HOMEPAGE", "homepage of")):
+            if rel in rels:
+                print(f"    {title} {short(rels[rel], 10)}")
+    return 0
+
+
+def cmd_stale(args: argparse.Namespace) -> int:
+    conn = connect(db_path(args.db))
+    snap = linked_snapshot(conn)
+    found: dict[tuple[str, str], set[str]] = {}
+    for src, rel, target, meta, state in conn.execute("""SELECT e.src, e.rel, n.label, e.meta, n.meta FROM edges e JOIN nodes n
+            ON n.snapshot_id = e.snapshot_id AND n.id = e.dst
+            WHERE e.snapshot_id = ? AND e.rel IN ('DEPENDS_ON', 'MENTIONS')""", (snap["id"],)):
+        meta, state = json.loads(meta), json.loads(state)
+        why = [f"now {target}"] if "as" in meta else []
+        why += [word for key, word in (("archived", "archived"), ("missing", "not found or not visible")) if state.get(key)]
+        if why:
+            uses = "used by" if rel == "DEPENDS_ON" else "mentioned in"
+            found.setdefault((f"{meta.get('as', target)}: {', '.join(why)}", uses), set()).add(f"{src[5:]}/{meta['file']}")
+    print(f"githubgraph stale (snapshot #{snap['id']}): {len({title for title, _ in found})} outdated references")
+    for (title, uses), places in sorted(found.items(), key=lambda f: (f[0][1] != "used by", f[0][0])):
+        print(f"  {title}; {uses} {short(places)}")
+    return int(bool(found))
+
+
 def cmd_people(args: argparse.Namespace) -> int:
     conn = connect(db_path(args.db))
     snap = linked_snapshot(conn)
@@ -506,9 +728,7 @@ def cmd_people(args: argparse.Namespace) -> int:
         print(title)
         for r in rows:
             if bool(json.loads(r["meta"]).get("bot")) == bots:
-                repos = sorted(r["repos"].split(","))
-                more = f" and {len(repos) - 5} more" if len(repos) > 5 else ""
-                print(f"  {r['label']}: commits in {r['commits']}, pull requests in {r['prs']} ({', '.join(repos[:5])}{more})")
+                print(f"  {r['label']}: commits in {r['commits']}, pull requests in {r['prs']} ({short(r['repos'].split(','))})")
     return 0
 
 
@@ -599,6 +819,16 @@ def main() -> int:
     p_impact.add_argument("repo", metavar="OWNER/REPO")
     p_impact.add_argument("--json", action="store_true")
     p_impact.set_defaults(func=cmd_impact)
+
+    p_copies = sub.add_parser("copies", help="Identical files across repos, and copies that differ")
+    p_copies.add_argument("repo", nargs="?", metavar="OWNER/REPO")
+    p_copies.set_defaults(func=cmd_copies)
+
+    p_hosts = sub.add_parser("hosts", help="Servers that repos send webhooks to or name as homepage")
+    p_hosts.set_defaults(func=cmd_hosts)
+
+    p_stale = sub.add_parser("stale", help="References to archived, renamed or missing repos")
+    p_stale.set_defaults(func=cmd_stale)
 
     p_people = sub.add_parser("people", help="Who commits and opens pull requests in which repos")
     p_people.set_defaults(func=cmd_people)

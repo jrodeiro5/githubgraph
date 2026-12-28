@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -20,6 +21,7 @@ class GraphTest(unittest.TestCase):
                      'rulesets': {'totalCount': 1}, 'defaultBranchRef': {'name': 'release/v1'}}
         self.repos = [self.repo, {'id': 'S', 'nameWithOwner': 'reader/site', 'isPrivate': True}]
         self.links = {'P': {}, 'S': {}}
+        self.mentions, self.outside, self.trees, self.hooks = [], {}, {}, []
         self.protection = 'true'
         gh = patch.object(githubgraph, 'run_gh', side_effect=self.gh)
         gh.start()
@@ -30,6 +32,22 @@ class GraphTest(unittest.TestCase):
             ids = [a[6:] for a in args if a.startswith('ids[]=')]
             return 0, json.dumps({'data': {'nodes': [
                 None if self.links[i] is None else {'id': i, **self.links[i]} for i in ids]}}), ''
+        if 'search/code' in args:
+            return (0, json.dumps({'items': self.mentions}), '') if self.mentions is not None else (1, '', 'limited')
+        if args[-1].startswith('query={ r0:'):
+            names = re.findall(r'(r\d+): repository\(owner: "(.+?)", name: "(.+?)"\)', args[-1])
+            data = {alias: self.outside.get(f'{o}/{n}', {'nameWithOwner': f'{o}/{n}', 'isArchived': False})
+                    for alias, o, n in names}
+            errors = [{'type': 'NOT_FOUND', 'path': [alias]} for alias, node in data.items() if node is None]
+            return int(bool(errors)), json.dumps({'data': data, 'errors': errors}), ''
+        if '/git/trees/' in args[1]:
+            tree = self.trees.get(args[1].split('/git/')[0][6:], {})
+            if tree is None:
+                return 1, '', 'failed'
+            return 0, json.dumps({'truncated': False, 'tree': [
+                {'path': p, 'sha': s, 'type': 'blob', 'mode': '100644', 'size': 9} for p, s in tree.items()]}), ''
+        if '/hooks' in args[1]:
+            return (0, json.dumps(self.hooks), '') if self.hooks is not None else (1, '', 'not authorized')
         if args[:2] == ['api', 'graphql']:
             pages = [{'data': {'viewer': {'login': self.viewer, 'repositories': {'nodes': [r]}}}}
                      for r in self.repos]
@@ -121,6 +139,69 @@ class GraphTest(unittest.TestCase):
         self.cli('scan')
         self.assertIn('+0 / -0', self.cli('diff'))
         self.assertFalse(json.loads(self.cli('impact', 'reader/site', '--json'))['complete'])
+
+    def test_copies(self):
+        third = {'id': 'T', 'nameWithOwner': 'reader/tool', 'defaultBranchRef': {'name': 'main'}}
+        self.repos[1]['defaultBranchRef'] = {'name': 'main'}
+        self.repos.append(third)
+        self.links['T'] = {}
+        self.trees = {'team/project': {'ci.yml': 'a', 'README.md': 'x', 'LICENSE': 'l', 'old/run.sh': 'r'},
+                      'reader/site': {'ci.yml': 'a', 'README.md': 'y', 'LICENSE': 'l', 'run.sh': 'r'},
+                      'reader/tool': {'ci.yml': 'b', 'README.md': 'z'}}
+        self.cli('scan')
+        out = self.cli('copies')
+        self.assertIn('2 reader/site = team/project', out)
+        self.assertIn('ci.yml: 3 repositories, 2 versions, the most common in 2', out)
+        self.assertNotIn('README', out)
+        self.assertNotIn('LICENSE', out)
+        one = self.cli('copies', 'Reader/Site')
+        self.assertIn('ci.yml: same in team/project; different in reader/tool', one)
+        self.assertIn('run.sh: same in team/project', one)
+        self.assertIn('ci.yml: different in reader/site, team/project', self.cli('copies', 'reader/tool'))
+        self.cli('copies', 'no/such', status=1)
+
+    def test_hosts(self):
+        self.repos[1].update(viewerPermission='ADMIN', homepageUrl='https://site.example/docs')
+        self.cli('scan')
+        self.hooks = [{'config': {'url': 'https://user:pw@ci.example/in?token=hush'}, 'active': True,
+                       'last_response': {'code': 502}}]
+        self.cli('scan')
+        out = self.cli('hosts')
+        self.assertIn('ci.example\n    webhooks from reader/site (last delivery 502)', out)
+        self.assertIn('site.example\n    homepage of reader/site', out)
+        self.assertIn('+ repo:reader/site -[NOTIFIES]-> host:ci.example', self.cli('diff', status=1))
+        with open(self.db, 'rb') as db:
+            self.assertNotIn(b'hush', db.read())
+        self.hooks = None
+        self.cli('scan')
+        self.assertIn('+0 / -0', self.cli('diff'))
+
+    def test_stale(self):
+        self.repos[1]['isArchived'] = True
+        self.links['P'] = {'workflows': {'entries': [{'name': 'ci.yml', 'object': {
+            'text': '- uses: old/action@v1\n- uses: dead/action@v1\n- uses: gone/action@v1\n- uses: fine/action@v1'}}]}}
+        self.outside = {'old/action': {'nameWithOwner': 'new/action', 'isArchived': False},
+                        'dead/action': {'nameWithOwner': 'dead/action', 'isArchived': True}, 'gone/action': None}
+        self.mentions = [{'repository': {'full_name': 'team/project'}, 'path': 'docs/a.md',
+                          'text_matches': [{'fragment': 'see https://github.com/team/project and https://github.com/reader/site.git.'}]}]
+        self.cli('scan')
+        out = self.cli('stale', status=1)
+        self.assertIn('old/action: now new/action; used by team/project/.github/workflows/ci.yml', out)
+        self.assertIn('dead/action: archived; used by', out)
+        self.assertIn('gone/action: not found or not visible; used by', out)
+        self.assertIn('4 outdated references', out)
+        self.assertNotIn('fine/action', out)
+        self.assertIn('1 direct', self.cli('impact', 'new/action'))
+
+    def test_failed_reads_are_not_empty_results(self):
+        self.repo['viewerPermission'] = 'ADMIN'
+        self.trees, self.hooks, self.mentions = {'team/project': None}, None, None
+        self.cli('scan')
+        for command, what in (('copies', 'files'), ('hosts', 'webhooks')):
+            err = io.StringIO()
+            with patch('sys.argv', ['githubgraph', '--db', self.db, command]), redirect_stdout(io.StringIO()), redirect_stderr(err):
+                githubgraph.main()
+            self.assertIn(f'{what} not read in', err.getvalue())
 
     def test_database_from_0_1(self):
         old = githubgraph.SCHEMA + "INSERT INTO snapshots VALUES (1, 'then', 'reader', 0);"

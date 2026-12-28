@@ -44,6 +44,9 @@ gh auth status
 |---|---|
 | `githubgraph scan` | Takes a snapshot of repositories and access |
 | `githubgraph impact OWNER/REPO [--json]` | What is affected if this repository or Action changes? |
+| `githubgraph copies [OWNER/REPO]` | Which files are identical in several repositories, and which copies differ? |
+| `githubgraph hosts` | Which servers receive webhooks, and from which repositories? |
+| `githubgraph stale` | Which references point to archived, renamed or missing repositories? |
 | `githubgraph people` | Who commits and opens pull requests where? Bots apart |
 | `githubgraph map [--external]` | How do repositories depend on each other? Prints [Mermaid](https://mermaid.js.org/) |
 | `githubgraph audit [--json]` | What needs attention in the latest snapshot? |
@@ -64,17 +67,23 @@ It does not see packages installed from a registry by name, manifests in subfold
 
 `people` covers the last 50 default-branch commits and the last 50 pull requests of each repository. Commits without a linked GitHub account are skipped. Sharing a person is not a dependency, so people never count in `impact`. A few automations use ordinary accounts and appear as people.
 
-Archived repositories and forks are not read for either. The scan makes one extra request per 10 repositories. `map` prints private repository names: check before sharing it.
+`copies` compares Git content hashes, so no file is downloaded. It covers whole repositories, except symlinks, empty files and license texts. The same content does not show who copied whom, and a different copy may be deliberate. Only files with a copy elsewhere, or another version of one, are stored.
+
+`hosts` lists webhook servers and homepages. Webhooks need admin access to the repository. Only the host is stored, because webhook URLs can carry tokens.
+
+`stale` checks every dependency, plus the GitHub links that code search finds in your files. Code search does not index everything and covers up to four owners. "Not found" can also mean that your account cannot see the repository.
+
+Archived repositories and forks are not read for any of these. The scan makes about two extra requests per repository. `map` prints private repository names: check before sharing it.
 
 ### Access and security
 
-`lose` lists recorded ownership and access edges, not a prediction of access inherited through teams. `diff` compares the last two complete, same-account snapshots, including permission, dependency and people changes. It reports new people, but not people who drop out of the recent activity window. It refuses to compare if either of the last two is partial. `scan --limit N` limits records and follow-up checks, not the initial paginated inventory.
+`lose` lists recorded ownership and access edges, not a prediction of access inherited through teams. `diff` compares the last two complete, same-account snapshots, including permission, dependency and people changes. It also reports webhook changes. It reports new people, but not people who drop out of the recent activity window. It refuses to compare if either of the last two is partial. `scan --limit N` limits records and follow-up checks, not the initial paginated inventory.
 
 Use `scan --with-secure` with [gh-secure](https://github.com/GitHubSecurityLab/gh-secure) for security settings and open Code Scanning and Dependabot counts on active public repositories. Add `--all-secure` to include private ones. Access restrictions can leave fields unknown (`null`), not zero. A clean audit does not certify coverage. GitHub's protected flag covers the default branch, not every branch or every policy.
 
 Only `scan` uses the network. The SQLite file contains sensitive account names, private repository metadata and permissions. Keep it private. Default: `~/.local/share/githubgraph/graph.db`. Set `GITHUBGRAPH_DB` or use `githubgraph --db PATH scan` to isolate accounts and hosts. Use a new database for each host.
 
-Exit codes: 0 success, 1 audit warnings, changes between snapshots or missing repository, 2 invalid input or unavailable comparison.
+Exit codes: 0 success, 1 audit warnings, outdated references, changes between snapshots or missing repository, 2 invalid input or unavailable comparison.
 
 ## Development
 

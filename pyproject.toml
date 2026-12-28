@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "githubgraph"
-version = "0.2.0"
+version = "0.3.0"
 description = "See which GitHub repositories depend on each other, who works on them and who can access them"
 requires-python = ">=3.10"
 readme = "README.md"
