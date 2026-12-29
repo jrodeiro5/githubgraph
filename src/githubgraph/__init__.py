@@ -353,11 +353,20 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if args.limit < 0:
         raise ValueError("--limit must be non-negative")
     filters = scan_filters(args)
-    kept = [r for r in repos
-            if not (filters["no_private"] and r.get("isPrivate")) and owner_of(r).lower() not in filters["exclude_org"]]
-    excluded = len(repos) - len(kept)
+    kept, left_out = [], set()
+    for r in repos:
+        if (filters["no_private"] and r.get("isPrivate")) or owner_of(r).lower() in filters["exclude_org"]:
+            left_out.add(r["nameWithOwner"].lower())
+        else:
+            kept.append(r)
+    excluded = len(left_out)
     repos = kept
     partial = 0 < args.limit < len(repos)
+
+    def left_out_target(name: str) -> bool:
+        """A reference to an excluded repository must not put its name in the database."""
+        low = name.lower()
+        return low in left_out or low.split("/")[0] in filters["exclude_org"]
     if partial:
         repos = repos[:args.limit]
     posture = []
@@ -424,6 +433,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
                   for e in (data.get("workflows") or {}).get("entries") or [] if e["name"].endswith((".yml", ".yaml"))]
         for path, text in files:
             for name in sorted(find_links(path, text or "")):
+                if left_out_target(name):
+                    continue
                 refs.append((nwo, "DEPENDS_ON", name, {"kind": LINK_FILES.get(path, "workflow"), "file": path}))
         people = set()
         for pr in (data.get("pullRequests") or {}).get("nodes") or []:
@@ -446,7 +457,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if mentions is None:
         print("githubgraph: code search failed; mentions of other repositories not recorded", file=sys.stderr)
     scanned = {r["nameWithOwner"] for r in active}
-    refs += [(repo, "MENTIONS", name, {"file": path}) for repo, path, name in mentions or [] if repo in scanned]
+    refs += [(repo, "MENTIONS", name, {"file": path}) for repo, path, name in mentions or []
+             if repo in scanned and not left_out_target(name)]
     known = resolve_repos(sorted({name.lower() for _, _, name, _ in refs} - names.keys()))
     for repo, rel, name, meta in refs:
         state = known.get(name.lower(), {})
