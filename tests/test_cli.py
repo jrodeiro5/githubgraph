@@ -111,6 +111,13 @@ class GraphTest(unittest.TestCase):
         self.cli('scan', '--exclude-org', 'acme')
         self.cli('diff', status=2)
 
+    def test_excluded_repositories_stay_out_of_the_database(self):
+        self.links['P'] = {'f0': {'text': '{"extends": ["github>reader/site:base", "github>other/config:base"]}'}}
+        self.cli('scan', '--no-private')
+        self.assertNotIn('reader/site', self.cli('map', '--external'))
+        affected = json.loads(self.cli('impact', 'other/config', '--json'))['affected']
+        self.assertEqual([(f['repo'], f['direct']) for f in affected], [('team/project', True)])
+
     def test_old_snapshot_table_gains_filters(self):
         with closing(sqlite3.connect(self.db)) as conn:
             conn.executescript("CREATE TABLE snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT,"
