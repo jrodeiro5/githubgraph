@@ -4,8 +4,9 @@ build-backend = "uv_build"
 
 [project]
 name = "githubgraph"
-version = "0.3.1"
+version = "0.4.0"
 description = "See which GitHub repositories depend on each other, who works on them and who can access them"
+authors = [{ name = "Javier Rodeiro", email = "hello@javierrodeiro.com" }]
 requires-python = ">=3.10"
 readme = "README.md"
 license = "MIT"

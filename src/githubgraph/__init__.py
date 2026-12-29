@@ -77,7 +77,8 @@ CREATE TABLE IF NOT EXISTS snapshots (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   taken_at TEXT NOT NULL,
   viewer TEXT NOT NULL,
-  partial INTEGER NOT NULL
+  partial INTEGER NOT NULL,
+  filters TEXT NOT NULL DEFAULT '{}'
 );
 CREATE TABLE IF NOT EXISTS nodes (
   snapshot_id INTEGER NOT NULL,
@@ -123,7 +124,7 @@ CREATE INDEX IF NOT EXISTS idx_edges_snap ON edges(snapshot_id, src, rel, dst);
 def db_path(arg: str | None) -> Path:
     raw = arg or os.environ.get("GITHUBGRAPH_DB") or DEFAULT_DB
     p = Path(os.path.expanduser(raw))
-    p.parent.mkdir(parents=True, exist_ok=True)
+    p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     return p
 
 
@@ -132,9 +133,13 @@ def connect(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
-    if "links" not in {row["name"] for row in conn.execute("PRAGMA table_info(snapshots)")}:
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(snapshots)")}
+    if "links" not in columns:
         # 1 = every active repository was read for dependencies and people
         conn.execute("ALTER TABLE snapshots ADD COLUMN links INTEGER NOT NULL DEFAULT 0")
+    if "filters" not in columns:
+        # repositories left out of the scan; older snapshots did not record them
+        conn.execute("ALTER TABLE snapshots ADD COLUMN filters TEXT NOT NULL DEFAULT '{}'")
     return conn
 
 
@@ -194,7 +199,7 @@ def probe_gh_secure(nwo: str) -> tuple[int | None, int | None, dict[str, bool]]:
 
 def alert_count(repo: str, kind: str) -> int | None:
     endpoint = f"repos/{repo}/{kind}/alerts?state=open&per_page=100"
-    rc, out, _ = run_gh(["api", endpoint, "--paginate", "--jq", "length"])
+    rc, out, _ = run_gh(["api", "--paginate", "--jq", "length", "--", endpoint])
     pages = out.splitlines()
     return sum(map(int, pages)) if not rc and pages and all(p.isdigit() for p in pages) else None
 
@@ -202,7 +207,7 @@ def alert_count(repo: str, kind: str) -> int | None:
 def branch_protected(repo: str, branch: str) -> bool | None:
     if not branch:
         return None
-    rc, out, _ = run_gh(["api", f"repos/{repo}/branches/{quote(branch, safe='')}", "--jq", ".protected"])
+    rc, out, _ = run_gh(["api", "--jq", ".protected", "--", f"repos/{repo}/branches/{quote(branch, safe='')}"])
     return None if rc else {"true": True, "false": False}.get(out.strip())
 
 
@@ -264,7 +269,7 @@ def fetch_files(repo: dict) -> dict[str, str] | None:
     """Git blob SHA by path. Equal SHAs mean equal content, so nothing is downloaded."""
     if not repo.get("defaultBranchRef"):
         return {}  # empty repository
-    tree = gh_json(["api", f"repos/{repo['nameWithOwner']}/git/trees/HEAD?recursive=1"])
+    tree = gh_json(["api", "--", f"repos/{repo['nameWithOwner']}/git/trees/HEAD?recursive=1"])
     if not tree or tree.get("truncated"):
         return None
     return {e["path"]: e["sha"] for e in tree["tree"]
@@ -286,7 +291,7 @@ def copied_files(files: dict[str, dict[str, str]]) -> list[tuple[str, str, str]]
 def fetch_hooks(repo: dict) -> list[dict] | None:
     if repo.get("viewerPermission") != "ADMIN":
         return None
-    hooks = gh_json(["api", f"repos/{repo['nameWithOwner']}/hooks?per_page=100"])
+    hooks = gh_json(["api", "--", f"repos/{repo['nameWithOwner']}/hooks?per_page=100"])
     if hooks is None:
         return None
     # Webhook URLs can carry tokens: keep the host only.
@@ -333,11 +338,35 @@ def resolve_repos(names: list[str]) -> dict[str, dict]:
     return found
 
 
+def owner_of(repo: dict) -> str:
+    return (repo.get("owner") or {}).get("login") or repo["nameWithOwner"].split("/")[0]
+
+
+def scan_filters(args: argparse.Namespace) -> dict:
+    """Repositories left out of the scan, recorded with the snapshot so `diff` can refuse mismatches."""
+    orgs = {o.strip().lstrip("@").lower() for o in args.exclude_org or []}
+    return {"no_private": bool(args.no_private), "exclude_org": sorted(o for o in orgs if o)}
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
     viewer, repos = fetch_repos_graphql()
     if args.limit < 0:
         raise ValueError("--limit must be non-negative")
+    filters = scan_filters(args)
+    kept, left_out = [], set()
+    for r in repos:
+        if (filters["no_private"] and r.get("isPrivate")) or owner_of(r).lower() in filters["exclude_org"]:
+            left_out.add(r["nameWithOwner"].lower())
+        else:
+            kept.append(r)
+    excluded = len(left_out)
+    repos = kept
     partial = 0 < args.limit < len(repos)
+
+    def left_out_target(name: str) -> bool:
+        """A reference to an excluded repository must not put its name in the database."""
+        low = name.lower()
+        return low in left_out or low.split("/")[0] in filters["exclude_org"]
     if partial:
         repos = repos[:args.limit]
     posture = []
@@ -357,7 +386,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
     secure_checked = 0
     for r in repos:
         nwo = r["nameWithOwner"]
-        owner = (r.get("owner") or {}).get("login") or nwo.split("/")[0]
+        owner = owner_of(r)
         is_private = bool(r.get("isPrivate"))
         is_archived = bool(r.get("isArchived"))
         is_fork = bool(r.get("isFork"))
@@ -404,6 +433,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
                   for e in (data.get("workflows") or {}).get("entries") or [] if e["name"].endswith((".yml", ".yaml"))]
         for path, text in files:
             for name in sorted(find_links(path, text or "")):
+                if left_out_target(name):
+                    continue
                 refs.append((nwo, "DEPENDS_ON", name, {"kind": LINK_FILES.get(path, "workflow"), "file": path}))
         people = set()
         for pr in (data.get("pullRequests") or {}).get("nodes") or []:
@@ -426,7 +457,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if mentions is None:
         print("githubgraph: code search failed; mentions of other repositories not recorded", file=sys.stderr)
     scanned = {r["nameWithOwner"] for r in active}
-    refs += [(repo, "MENTIONS", name, {"file": path}) for repo, path, name in mentions or [] if repo in scanned]
+    refs += [(repo, "MENTIONS", name, {"file": path}) for repo, path, name in mentions or []
+             if repo in scanned and not left_out_target(name)]
     known = resolve_repos(sorted({name.lower() for _, _, name, _ in refs} - names.keys()))
     for repo, rel, name, meta in refs:
         state = known.get(name.lower(), {})
@@ -457,8 +489,8 @@ def cmd_scan(args: argparse.Namespace) -> int:
     # Do not hold a SQLite write lock while waiting for GitHub.
     conn = connect(db_path(args.db))
     taken_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    cur = conn.execute("INSERT INTO snapshots (taken_at, viewer, partial, links) VALUES (?, ?, ?, ?)",
-                       (taken_at, viewer, partial, not unread))
+    cur = conn.execute("INSERT INTO snapshots (taken_at, viewer, partial, links, filters) VALUES (?, ?, ?, ?, ?)",
+                       (taken_at, viewer, partial, not unread, json.dumps(filters, sort_keys=True)))
     snap_id = cur.lastrowid
     conn.executemany("INSERT INTO repo_posture VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                      ((snap_id, *row) for row in posture))
@@ -473,12 +505,13 @@ def cmd_scan(args: argparse.Namespace) -> int:
     )
     conn.executemany("INSERT INTO files VALUES (?, ?, ?, ?)", ((snap_id, *row) for row in copied))
     conn.commit()
-    print(f"githubgraph: snapshot #{snap_id} ({taken_at}) — viewer={viewer} repos={len(repos)} nodes={len(nodes)} edges={len(edges)} gh-secure={secure_checked}")
+    skipped = f" excluded={excluded}" if excluded else ""
+    print(f"githubgraph: snapshot #{snap_id} ({taken_at}) — viewer={viewer} repos={len(repos)}{skipped} nodes={len(nodes)} edges={len(edges)} gh-secure={secure_checked}")
     return 0
 
 
 def latest_snapshot(conn: sqlite3.Connection) -> sqlite3.Row | None:
-    return conn.execute("SELECT id, taken_at, viewer, links FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
+    return conn.execute("SELECT id, taken_at, viewer, links, filters FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
@@ -548,14 +581,22 @@ def cmd_lose(args: argparse.Namespace) -> int:
     return 0
 
 
+def recorded_filters(snap: sqlite3.Row) -> dict:
+    """Filters a snapshot was taken with. Snapshots from before they were recorded excluded nothing."""
+    data = json.loads(snap["filters"] or "{}")
+    return {"no_private": bool(data.get("no_private")), "exclude_org": sorted(data.get("exclude_org") or [])}
+
+
 def cmd_diff(args: argparse.Namespace) -> int:
     conn = connect(db_path(args.db))
-    snaps = conn.execute("SELECT id, viewer, partial, links FROM snapshots ORDER BY id DESC LIMIT 2").fetchall()
+    snaps = conn.execute("SELECT id, viewer, partial, links, filters FROM snapshots ORDER BY id DESC LIMIT 2").fetchall()
     if len(snaps) < 2:
         print("githubgraph diff: need at least 2 snapshots", file=sys.stderr)
         return 2
     if any(s["partial"] for s in snaps) or snaps[0]["viewer"] != snaps[1]["viewer"]:
         raise ValueError("diff requires two complete snapshots from the same account")
+    if recorded_filters(snaps[0]) != recorded_filters(snaps[1]):
+        raise ValueError("diff requires the same --exclude-org/--no-private filters in both snapshots")
     new_id, old_id = snaps[0]["id"], snaps[1]["id"]
 
     def readable(sid):
@@ -807,6 +848,9 @@ def main() -> int:
     p_scan.add_argument("--with-secure", action="store_true", help="Run `gh secure status` on active public repos")
     p_scan.add_argument("--all-secure", action="store_true", help="Include private repos when --with-secure is set")
     p_scan.add_argument("--limit", type=int, default=0, help="Limit repos scanned (0 = all)")
+    p_scan.add_argument("--exclude-org", action="append", default=[], metavar="ORG",
+                        help="Skip repositories owned by this organization or user (repeatable)")
+    p_scan.add_argument("--no-private", action="store_true", help="Skip private repositories")
     p_scan.set_defaults(func=cmd_scan)
 
     p_audit = sub.add_parser("audit", help="Audit latest snapshot for security/access findings")
