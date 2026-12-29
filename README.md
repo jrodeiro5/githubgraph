@@ -87,9 +87,9 @@ Only `scan` uses the network. Default database: `~/.local/share/githubgraph/grap
 
 ### What it stores
 
-The database is the product: everything a scan learned about the account. It holds the names of private repositories, who has access to each one and with which permission, and the GitHub logins of the people who commit and open pull requests there. File contents, tokens and webhook URLs are never stored, only the host a webhook points at.
+The database is the product: everything a scan learned about the account. It holds the names of private repositories, who owns each one, the permission the scanned account has on it, and the GitHub logins of the people who commit and open pull requests there. Collaborator and team lists are not stored, so `lose` shows the scanned account's own access, not everyone who can reach a repository. File contents, tokens and webhook URLs are never stored, only the host a webhook points at.
 
-The file is created `0600` inside a `0700` directory (`~/.local/share/githubgraph/graph.db`). On a company laptop that is company data at rest: one scan writes company repository names and your colleagues' permissions into your home directory. Ask before you run it against an account that is not yours, keep the file out of shared and synced folders, and delete it when you no longer need it.
+The file is created `0600` inside a `0700` directory (`~/.local/share/githubgraph/graph.db`). On a company laptop that is company data at rest: one scan writes company repository names, who owns them, your own access level and the logins of colleagues who commit or open pull requests into your home directory. Ask before you run it against an account that is not yours, keep the file out of shared and synced folders, and delete it when you no longer need it.
 
 A scan records every repository the account can see. To leave some out:
 
@@ -98,7 +98,7 @@ githubgraph scan --no-private                                   # public reposit
 githubgraph scan --exclude-org team-internal --exclude-org old-org
 ```
 
-Excluded repositories are not recorded and cost no extra request; the inventory itself is still the one paginated query GitHub answers for the account. `diff` refuses to compare two snapshots taken with different filters, so keep the same flags when you want to compare.
+Excluded repositories are not recorded and cost no extra request; the inventory itself is still the one paginated query GitHub answers for the account. A dependency or code-search reference to an excluded repository is dropped as well, so its name does not reach the database through another repository. `diff` refuses to compare two snapshots taken with different filters, so keep the same flags when you want to compare.
 
 Exit codes: 0 success, 1 audit warnings, outdated references, changes between snapshots or missing repository, 2 invalid input or unavailable comparison.
 
