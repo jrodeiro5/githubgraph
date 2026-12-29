@@ -15,6 +15,7 @@ class GraphTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
+        self.tmp = temp.name
         self.db = temp.name + '/graph.db'
         self.viewer = 'reader'
         self.repo = {'id': 'P', 'nameWithOwner': 'team/project', 'viewerPermission': 'WRITE',
@@ -26,6 +27,11 @@ class GraphTest(unittest.TestCase):
         gh = patch.object(githubgraph, 'run_gh', side_effect=self.gh)
         gh.start()
         self.addCleanup(gh.stop)
+
+    @staticmethod
+    def endpoint(args):
+        """The gh api endpoint, which now comes after a `--` separator."""
+        return args[args.index('--') + 1] if '--' in args else args[1]
 
     def gh(self, args):
         if any(a.startswith('ids[]=') for a in args):
@@ -40,13 +46,13 @@ class GraphTest(unittest.TestCase):
                     for alias, o, n in names}
             errors = [{'type': 'NOT_FOUND', 'path': [alias]} for alias, node in data.items() if node is None]
             return int(bool(errors)), json.dumps({'data': data, 'errors': errors}), ''
-        if '/git/trees/' in args[1]:
-            tree = self.trees.get(args[1].split('/git/')[0][6:], {})
+        if '/git/trees/' in self.endpoint(args):
+            tree = self.trees.get(self.endpoint(args).split('/git/')[0][6:], {})
             if tree is None:
                 return 1, '', 'failed'
             return 0, json.dumps({'truncated': False, 'tree': [
                 {'path': p, 'sha': s, 'type': 'blob', 'mode': '100644', 'size': 9} for p, s in tree.items()]}), ''
-        if '/hooks' in args[1]:
+        if '/hooks' in self.endpoint(args):
             return (0, json.dumps(self.hooks), '') if self.hooks is not None else (1, '', 'not authorized')
         if args[:2] == ['api', 'graphql']:
             pages = [{'data': {'viewer': {'login': self.viewer, 'repositories': {'nodes': [r]}}}}
@@ -54,11 +60,11 @@ class GraphTest(unittest.TestCase):
             return 0, json.dumps(pages), ''
         if args[0] == 'secure':
             return 0, '\u2717 Branch Protection\n\u2713 Code Scanning', ''
-        if args[1].endswith('/branches/release%2Fv1'):
+        if self.endpoint(args).endswith('/branches/release%2Fv1'):
             return 0, self.protection, ''
-        if 'code-scanning' in args[1]:
+        if 'code-scanning' in self.endpoint(args):
             return 0, '100\n7\n' if '--paginate' in args else '100\n', ''
-        if 'dependabot' in args[1]:
+        if 'dependabot' in self.endpoint(args):
             return 1, '', 'not authorized'
         self.fail(args)
 
@@ -87,6 +93,31 @@ class GraphTest(unittest.TestCase):
     def test_database_is_private(self):
         self.cli('scan')
         self.assertEqual(os.stat(self.db).st_mode & 0o077, 0)
+        self.db = os.path.join(self.tmp, 'nested', 'graph.db')
+        self.cli('scan')
+        self.assertEqual(os.stat(os.path.dirname(self.db)).st_mode & 0o077, 0)
+
+    def test_scan_filters(self):
+        self.repos.append({'id': 'A', 'nameWithOwner': 'acme/tool', 'owner': {'login': 'acme'},
+                           'viewerPermission': 'READ'})
+        self.links['A'] = {}
+        self.cli('scan', '--no-private', '--exclude-org', '@ACME')
+        reader = self.cli('lose', 'reader')
+        self.assertIn('team/project', reader)
+        self.assertNotIn('reader/site', reader)
+        self.assertIn('no edges for account:acme', self.cli('lose', 'acme'))
+        self.cli('scan', '--no-private', '--exclude-org', 'acme')
+        self.assertIn('+0 / -0', self.cli('diff'))
+        self.cli('scan', '--exclude-org', 'acme')
+        self.cli('diff', status=2)
+
+    def test_old_snapshot_table_gains_filters(self):
+        with closing(sqlite3.connect(self.db)) as conn:
+            conn.executescript("CREATE TABLE snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                               " taken_at TEXT NOT NULL, viewer TEXT NOT NULL, partial INTEGER NOT NULL);")
+        self.assertIn('snapshot #1', self.cli('scan'))
+        self.assertIn('snapshot #2', self.cli('scan'))
+        self.assertIn('+0 / -0', self.cli('diff'))
 
     def test_version(self):
         self.assertRegex(self.cli('--version'), r'^githubgraph \d+\.\d+\.\d+')
@@ -204,7 +235,7 @@ class GraphTest(unittest.TestCase):
             self.assertIn(f'{what} not read in', err.getvalue())
 
     def test_database_from_0_1(self):
-        old = githubgraph.SCHEMA + "INSERT INTO snapshots VALUES (1, 'then', 'reader', 0);"
+        old = githubgraph.SCHEMA + "INSERT INTO snapshots (id, taken_at, viewer, partial) VALUES (1, 'then', 'reader', 0);"
         with closing(sqlite3.connect(self.db)) as conn:
             conn.executescript(old)
         self.cli('scan')
