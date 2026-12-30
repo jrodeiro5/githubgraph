@@ -100,7 +100,9 @@ Archived repositories and forks are not read for any of these. The scan makes ab
 
 ### Access and security
 
-`lose` lists recorded ownership and access edges, not a prediction of access inherited through teams. `diff` compares the last two complete, same-account snapshots, including permission, dependency and people changes. It also reports webhook changes. It reports new people, but not people who drop out of the recent activity window. It refuses to compare if either of the last two is partial. `scan --limit N` limits records and follow-up checks, not the initial paginated inventory.
+`lose` lists recorded ownership and access edges, not a prediction of access inherited through teams. `diff` compares the last two complete, same-account snapshots, including permission, dependency and people changes. It also reports webhook changes, and GitHub Apps added to an organization, removed from it or given other permissions. It reports new people, but not people who drop out of the recent activity window. It refuses to compare if either of the last two is partial. `scan --limit N` limits records and follow-up checks, not the initial paginated inventory.
+
+`scan` lists the GitHub Apps installed on your organizations and on those that own a scanned repository, with their permissions and whether they reach all repositories or only selected ones. GitHub shows this to organization owners only; for other organizations `audit` reports `apps-unknown`. `audit` also names the apps that can change code, workflows, Actions, secrets or settings in all repositories. Apps and OAuth access on your personal account are not covered, because the GitHub CLI token cannot list them: review them in [your settings](https://github.com/settings/installations).
 
 Use `--no-private` or `--exclude-org ORG` (repeatable) to keep repositories out of a scan; see [What it stores](#what-it-stores).
 
@@ -110,7 +112,7 @@ Only `scan` uses the network. Default database: `~/.local/share/githubgraph/grap
 
 ### What it stores
 
-The database is the product: everything a scan learned about the account. It holds the names of private repositories, who owns each one, the permission the scanned account has on it, and the GitHub logins of the people who commit and open pull requests there. Collaborator and team lists are not stored, so `lose` shows the scanned account's own access, not everyone who can reach a repository. File contents, tokens and webhook URLs are never stored, only the host a webhook points at.
+The database is the product: everything a scan learned about the account. It holds the names of private repositories, who owns each one, the permission the scanned account has on it, and the GitHub logins of the people who commit and open pull requests there. For organizations you own, it also holds the installed GitHub Apps and their permissions. Collaborator and team lists are not stored, so `lose` shows the scanned account's own access, not everyone who can reach a repository. File contents, tokens and webhook URLs are never stored, only the host a webhook points at.
 
 The file is created `0600` inside a `0700` directory (`~/.local/share/githubgraph/graph.db`). On a company laptop that is company data at rest: one scan writes company repository names, who owns them, your own access level and the logins of colleagues who commit or open pull requests into your home directory. Ask before you run it against an account that is not yours, keep the file out of shared and synced folders, and delete it when you no longer need it.
 
