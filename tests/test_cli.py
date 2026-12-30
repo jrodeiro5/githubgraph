@@ -23,7 +23,7 @@ class GraphTest(unittest.TestCase):
         self.repos = [self.repo, {'id': 'S', 'nameWithOwner': 'reader/site', 'isPrivate': True}]
         self.links = {'P': {}, 'S': {}}
         self.mentions, self.outside, self.trees, self.hooks = [], {}, {}, []
-        self.protection, self.apps, self.orgs = 'true', [], []
+        self.protection, self.apps, self.orgs, self.org_rules = 'true', [], [], {}
         gh = patch.object(githubgraph, 'run_gh', side_effect=self.gh)
         gh.start()
         self.addCleanup(gh.stop)
@@ -58,6 +58,10 @@ class GraphTest(unittest.TestCase):
             return (0, json.dumps([{'installations': [a]} for a in self.apps]), '') if self.apps is not None else (1, '', 'not owner')
         if '/hooks' in self.endpoint(args):
             return (0, json.dumps(self.hooks), '') if self.hooks is not None else (1, '', 'not authorized')
+        if self.endpoint(args).startswith('orgs/'):
+            org = self.endpoint(args)[5:]
+            rules = self.org_rules.get(org)
+            return (0, json.dumps(rules), '') if rules is not None else (1, '', 'not authorized')
         if args[:2] == ['api', 'graphql']:
             pages = [{'data': {'viewer': {'login': self.viewer, 'repositories': {'nodes': [r]}}}}
                      for r in self.repos]
@@ -268,9 +272,10 @@ class GraphTest(unittest.TestCase):
         self.assertIn('(READ)', diff)
 
     def test_organization_apps(self):
-        def audit():
+        def audit(status=1):
             return [(f['kind'], f['org'], f.get('app'))
-                    for f in json.loads(self.cli('audit', '--json'))['findings'] if 'org' in f]
+                    for f in json.loads(self.cli('audit', '--json', status=status))['findings']
+                    if 'org' in f and f['kind'] != 'org-rules-unknown']
 
         self.repo['owner'] = {'__typename': 'Organization', 'login': 'team'}
         self.apps = None
@@ -284,7 +289,7 @@ class GraphTest(unittest.TestCase):
         self.cli('scan')
         self.assertIn('+0 / -0', self.cli('diff'))  # the first list is not a change
         self.assertEqual(audit(), [('app-write-all-repos:contents', 'team', 'builder')])
-        self.assertIn('app-write-all-repos:contents: builder on team', self.cli('audit'))
+        self.assertIn('app-write-all-repos:contents: builder on team', self.cli('audit', status=1))
         app['permissions']['workflows'] = 'write'
         self.apps = self.apps[:3]
         self.cli('scan')
@@ -302,7 +307,7 @@ class GraphTest(unittest.TestCase):
         self.cli('scan')
         self.assertEqual([org for _, org, _ in audit()], ['Empty', 'team'])
         self.cli('scan', '--exclude-org', 'team', '--exclude-org', 'empty')
-        self.assertEqual(audit(), [])
+        self.assertEqual(audit(status=0), [])
 
     def test_incomparable_snapshots(self):
         self.cli('scan')
@@ -311,6 +316,63 @@ class GraphTest(unittest.TestCase):
         self.cli('diff', status=2)
         self.cli('scan', '--limit', '1')
         self.cli('diff', status=2)
+
+    def test_audit_warns_when_security_not_scanned(self):
+        self.cli('scan')
+        text = self.cli('audit', status=1)
+        self.assertIn('[warn] security-not-scanned: 1 active public repo(s) (run: githubgraph scan --with-secure)', text)
+        findings = json.loads(self.cli('audit', '--json', status=1))['findings']
+        self.assertIn({'severity': 'warn', 'kind': 'security-not-scanned', 'repos': 1}, findings)
+
+        self.cli('scan', '--with-secure')
+        findings = json.loads(self.cli('audit', '--json', status=1))['findings']
+        self.assertFalse(any(f['kind'] == 'security-not-scanned' for f in findings))
+
+    def test_org_rules(self):
+        self.orgs = ['open-org', 'strict-org', 'partial-org', 'blind-org', 'skip-org']
+        self.org_rules = {
+            'open-org': {
+                'two_factor_requirement_enabled': False,
+                'members_can_delete_repositories': True,
+                'members_can_change_repo_visibility': True,
+            },
+            'strict-org': {
+                'two_factor_requirement_enabled': True,
+                'members_can_delete_repositories': False,
+                'members_can_change_repo_visibility': False,
+            },
+            'partial-org': {
+                'two_factor_requirement_enabled': True,
+                'members_can_delete_repositories': None,
+            },
+            'blind-org': None,
+            'skip-org': {
+                'two_factor_requirement_enabled': False,
+                'members_can_delete_repositories': True,
+                'members_can_change_repo_visibility': True,
+            },
+        }
+        self.cli('scan', '--with-secure', '--exclude-org', 'skip-org')
+        text = self.cli('audit', status=1)
+        self.assertIn('[warn] org-no-2fa-required: open-org', text)
+        self.assertIn('[warn] org-members-can-delete-repos: open-org', text)
+        self.assertIn('[warn] org-members-can-change-visibility: open-org', text)
+        self.assertIn('[info] org-delete-repos-unknown: partial-org', text)
+        self.assertIn('[info] org-change-visibility-unknown: partial-org', text)
+        self.assertIn('[info] org-rules-unknown: blind-org', text)
+        self.assertNotIn('strict-org', text)
+        self.assertNotIn('skip-org', text)
+
+        findings = json.loads(self.cli('audit', '--json', status=1))['findings']
+        by_org = {(f['org'], f['kind'], f['severity']) for f in findings if 'org' in f}
+        self.assertEqual(by_org, {
+            ('open-org', 'org-no-2fa-required', 'warn'),
+            ('open-org', 'org-members-can-delete-repos', 'warn'),
+            ('open-org', 'org-members-can-change-visibility', 'warn'),
+            ('partial-org', 'org-delete-repos-unknown', 'info'),
+            ('partial-org', 'org-change-visibility-unknown', 'info'),
+            ('blind-org', 'org-rules-unknown', 'info'),
+        })
 
     def test_failed_inventory_preserves_previous_snapshot(self):
         self.cli('scan')
