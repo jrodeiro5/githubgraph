@@ -27,7 +27,7 @@ query($endCursor: String) {
       nodes {
         id
         nameWithOwner
-        owner { login }
+        owner { __typename login }
         isPrivate
         isArchived
         isFork
@@ -211,6 +211,8 @@ def branch_protected(repo: str, branch: str) -> bool | None:
     return None if rc else {"true": True, "false": False}.get(out.strip())
 
 
+# App permissions that can change code, CI or repository settings.
+CODE_PERMISSIONS = ("actions", "administration", "contents", "secrets", "workflows")
 BOILERPLATE = re.compile(r"(^|/)(LICEN[SC]E|COPYING|CODE_OF_CONDUCT)[^/]*$", re.I)
 
 
@@ -297,6 +299,23 @@ def fetch_hooks(repo: dict) -> list[dict] | None:
     # Webhook URLs can carry tokens: keep the host only.
     return [{"host": urlsplit((h.get("config") or {}).get("url") or "").hostname, "active": h.get("active"),
              "status": (h.get("last_response") or {}).get("code")} for h in hooks]
+
+
+def fetch_apps(org: str) -> list[dict] | None:
+    """GitHub Apps installed on an organization. Only its owners can list them."""
+    pages = gh_json(["api", "--paginate", "--slurp", "--", f"orgs/{org}/installations?per_page=100"])
+    if pages is None:
+        return None
+    return [{"app": a["app_slug"], "repositories": a["repository_selection"], "permissions": a.get("permissions") or {},
+             "suspended": bool(a.get("suspended_at"))} for page in pages for a in page["installations"]]
+
+
+def describe_app(meta: dict) -> str:
+    by_level: dict[str, list[str]] = {}
+    for name, level in sorted(meta["permissions"].items()):
+        by_level.setdefault(level, []).append(name)
+    return "; ".join([f"{meta['repositories']} repositories", *(["suspended"] if meta["suspended"] else []),
+                      *(f"{level}: {', '.join(names)}" for level, names in sorted(by_level.items(), reverse=True))])
 
 
 def fetch_mentions(owners: list[str]) -> list[tuple[str, str, str]] | None:
@@ -486,6 +505,25 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 edges.append((f"repo:{nwo}", rel, f"host:{host}", meta))
     copied = copied_files(files)
 
+    # An organization without repositories can still have apps.
+    member_of = gh_json(["api", "--paginate", "--slurp", "--", "user/orgs?per_page=100"])
+    if member_of is None:
+        print("githubgraph: could not list your organizations; apps read only where a scanned repository exists", file=sys.stderr)
+    orgs = {owner_of(r) for r in repos if (r.get("owner") or {}).get("__typename") == "Organization"}
+    orgs |= {o["login"] for page in member_of or [] for o in page}
+    orgs = sorted(o for o in orgs if o.lower() not in filters["exclude_org"])
+    unlisted = []
+    for org, apps in zip(orgs, in_parallel(fetch_apps, orgs)):
+        nodes.setdefault(f"account:{org}", ("account", org, {}))[2].update(org=True, read=[] if apps is None else ["apps"])
+        if apps is None:
+            unlisted.append(org)
+        for app in apps or []:
+            slug = app.pop("app")
+            nodes[f"app:{slug}"] = ("app", slug, {})
+            edges.append((f"app:{slug}", "INSTALLED_ON", f"account:{org}", app))
+    if unlisted:
+        print(f"githubgraph: could not list the apps of {len(unlisted)} organizations: {', '.join(unlisted)}", file=sys.stderr)
+
     # Do not hold a SQLite write lock while waiting for GitHub.
     conn = connect(db_path(args.db))
     taken_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -549,12 +587,24 @@ def cmd_audit(args: argparse.Namespace) -> int:
             if perm in ("ADMIN", "WRITE", "MAINTAIN"):
                 findings.append({"severity": "info", "kind": f"third-party-write:{perm.lower()}", "repo": repo})
 
+    for org, meta in conn.execute("SELECT label, meta FROM nodes WHERE snapshot_id = ? AND kind = 'account' ORDER BY label", (sid,)):
+        meta = json.loads(meta)
+        if meta.get("org") and "apps" not in meta["read"]:
+            findings.append({"severity": "info", "kind": "apps-unknown", "org": org})
+    for src, dst, meta in conn.execute("SELECT src, dst, meta FROM edges WHERE snapshot_id = ? AND rel = 'INSTALLED_ON'"
+                                       " ORDER BY dst, src", (sid,)):
+        meta = json.loads(meta)
+        writes = [p for p in CODE_PERMISSIONS if meta["permissions"].get(p) == "write"]
+        if writes and meta["repositories"] == "all" and not meta["suspended"]:
+            findings.append({"severity": "info", "kind": f"app-write-all-repos:{','.join(writes)}",
+                             "org": dst.removeprefix("account:"), "app": src.removeprefix("app:")})
+
     if args.json:
         print(json.dumps({"snapshot": sid, "taken_at": snap["taken_at"], "findings": findings}, indent=2))
     else:
         print(f"githubgraph audit: snapshot #{sid} ({snap['taken_at']}) — {len(findings)} finding(s)")
         for f in findings:
-            print(f"  [{f['severity']}] {f['kind']}: {f['repo']}")
+            print(f"  [{f['severity']}] {f['kind']}: {f.get('repo') or ' on '.join(f[k] for k in ('app', 'org') if k in f)}")
     return 1 if any(f["severity"] == "warn" for f in findings) else 0
 
 
@@ -599,17 +649,22 @@ def cmd_diff(args: argparse.Namespace) -> int:
         raise ValueError("diff requires the same --exclude-org/--no-private filters in both snapshots")
     new_id, old_id = snaps[0]["id"], snaps[1]["id"]
 
-    def readable(sid):
-        rows = conn.execute("SELECT id, meta FROM nodes WHERE snapshot_id = ? AND kind = 'repo'", (sid,))
-        return {nid for nid, meta in rows if "webhooks" in json.loads(meta).get("read", ())}
+    def readable(sid, kind, what):
+        rows = conn.execute("SELECT id, meta FROM nodes WHERE snapshot_id = ? AND kind = ?", (sid, kind))
+        return {nid for nid, meta in rows if what in json.loads(meta).get("read", ())}
 
-    webhooks = readable(old_id) & readable(new_id)
+    webhooks = readable(old_id, "repo", "webhooks") & readable(new_id, "repo", "webhooks")
+    listed = readable(old_id, "account", "apps") & readable(new_id, "account", "apps")
 
     def edges(sid):
         rows = conn.execute("SELECT src, rel, dst, meta FROM edges WHERE snapshot_id = ?", (sid,))
         found = set()
         for src, rel, dst, meta in rows:
             if rel in ("MENTIONS", "HOMEPAGE") or rel == "NOTIFIES" and src not in webhooks:
+                continue
+            if rel == "INSTALLED_ON":
+                if dst in listed:
+                    found.add((src, rel, dst, describe_app(json.loads(meta))))
                 continue
             if snaps[0]["links"] and snaps[1]["links"] or rel in ("OWNS", "ACCESSES"):
                 meta = json.loads(meta)

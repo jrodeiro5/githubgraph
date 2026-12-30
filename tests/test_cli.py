@@ -23,7 +23,7 @@ class GraphTest(unittest.TestCase):
         self.repos = [self.repo, {'id': 'S', 'nameWithOwner': 'reader/site', 'isPrivate': True}]
         self.links = {'P': {}, 'S': {}}
         self.mentions, self.outside, self.trees, self.hooks = [], {}, {}, []
-        self.protection = 'true'
+        self.protection, self.apps, self.orgs = 'true', [], []
         gh = patch.object(githubgraph, 'run_gh', side_effect=self.gh)
         gh.start()
         self.addCleanup(gh.stop)
@@ -52,6 +52,10 @@ class GraphTest(unittest.TestCase):
                 return 1, '', 'failed'
             return 0, json.dumps({'truncated': False, 'tree': [
                 {'path': p, 'sha': s, 'type': 'blob', 'mode': '100644', 'size': 9} for p, s in tree.items()]}), ''
+        if self.endpoint(args).startswith('user/orgs'):
+            return (0, json.dumps([[{'login': o} for o in self.orgs]]), '') if self.orgs is not None else (1, '', 'no scope')
+        if '/installations' in self.endpoint(args):
+            return (0, json.dumps([{'installations': [a]} for a in self.apps]), '') if self.apps is not None else (1, '', 'not owner')
         if '/hooks' in self.endpoint(args):
             return (0, json.dumps(self.hooks), '') if self.hooks is not None else (1, '', 'not authorized')
         if args[:2] == ['api', 'graphql']:
@@ -262,6 +266,43 @@ class GraphTest(unittest.TestCase):
         diff = self.cli('diff', status=1)
         self.assertIn('(WRITE)', diff)
         self.assertIn('(READ)', diff)
+
+    def test_organization_apps(self):
+        def audit():
+            return [(f['kind'], f['org'], f.get('app'))
+                    for f in json.loads(self.cli('audit', '--json'))['findings'] if 'org' in f]
+
+        self.repo['owner'] = {'__typename': 'Organization', 'login': 'team'}
+        self.apps = None
+        self.cli('scan')
+        self.assertEqual(audit(), [('apps-unknown', 'team', None)])
+        app = {'app_slug': 'builder', 'repository_selection': 'all', 'suspended_at': None,
+               'permissions': {'metadata': 'read', 'contents': 'write', 'issues': 'write'}}
+        self.apps = [app, {**app, 'app_slug': 'tracker', 'permissions': {'issues': 'write'}},
+                     {**app, 'app_slug': 'narrow', 'repository_selection': 'selected'},
+                     {**app, 'app_slug': 'paused', 'suspended_at': 'then'}]
+        self.cli('scan')
+        self.assertIn('+0 / -0', self.cli('diff'))  # the first list is not a change
+        self.assertEqual(audit(), [('app-write-all-repos:contents', 'team', 'builder')])
+        self.assertIn('app-write-all-repos:contents: builder on team', self.cli('audit'))
+        app['permissions']['workflows'] = 'write'
+        self.apps = self.apps[:3]
+        self.cli('scan')
+        diff = self.cli('diff', status=1)
+        self.assertIn('+ app:builder -[INSTALLED_ON]-> account:team (all repositories; write: contents, issues, workflows; read: metadata)', diff)
+        self.assertIn('- app:paused', diff)
+        self.assertNotIn('tracker', diff)
+        self.apps = None
+        self.cli('scan')
+        self.assertIn('+0 / -0', self.cli('diff'))
+        self.apps, self.orgs = [app], None
+        self.cli('scan')
+        self.assertEqual([org for _, org, _ in audit()], ['team'])
+        self.orgs = ['Empty', 'team']
+        self.cli('scan')
+        self.assertEqual([org for _, org, _ in audit()], ['Empty', 'team'])
+        self.cli('scan', '--exclude-org', 'team', '--exclude-org', 'empty')
+        self.assertEqual(audit(), [])
 
     def test_incomparable_snapshots(self):
         self.cli('scan')
