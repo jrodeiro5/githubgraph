@@ -318,6 +318,21 @@ def describe_app(meta: dict) -> str:
                       *(f"{level}: {', '.join(names)}" for level, names in sorted(by_level.items(), reverse=True))])
 
 
+ORG_RULE_KEYS = (
+    "two_factor_requirement_enabled",
+    "members_can_delete_repositories",
+    "members_can_change_repo_visibility",
+)
+
+
+def fetch_org_rules(org: str) -> dict | None:
+    """Organization security rules. Missing values stay None so unknown never counts as safe."""
+    data = gh_json(["api", "--", f"orgs/{org}"])
+    if not isinstance(data, dict):
+        return None
+    return {k: data.get(k) for k in ORG_RULE_KEYS}
+
+
 def fetch_mentions(owners: list[str]) -> list[tuple[str, str, str]] | None:
     """(repository, file, mentioned repository) from GitHub code search."""
     found = set()
@@ -505,24 +520,35 @@ def cmd_scan(args: argparse.Namespace) -> int:
                 edges.append((f"repo:{nwo}", rel, f"host:{host}", meta))
     copied = copied_files(files)
 
-    # An organization without repositories can still have apps.
+    # An organization without repositories can still have apps or weak settings.
     member_of = gh_json(["api", "--paginate", "--slurp", "--", "user/orgs?per_page=100"])
     if member_of is None:
-        print("githubgraph: could not list your organizations; apps read only where a scanned repository exists", file=sys.stderr)
+        print("githubgraph: could not list your organizations; apps and org rules read only where a scanned repository exists", file=sys.stderr)
     orgs = {owner_of(r) for r in repos if (r.get("owner") or {}).get("__typename") == "Organization"}
     orgs |= {o["login"] for page in member_of or [] for o in page}
     orgs = sorted(o for o in orgs if o.lower() not in filters["exclude_org"])
-    unlisted = []
-    for org, apps in zip(orgs, in_parallel(fetch_apps, orgs)):
-        nodes.setdefault(f"account:{org}", ("account", org, {}))[2].update(org=True, read=[] if apps is None else ["apps"])
+    unlisted, unreadable_orgs = [], []
+    for org, apps, rules in zip(orgs, in_parallel(fetch_apps, orgs), in_parallel(fetch_org_rules, orgs)):
+        meta = nodes.setdefault(f"account:{org}", ("account", org, {}))[2]
+        meta["org"] = True
+        read = meta.setdefault("read", [])
         if apps is None:
             unlisted.append(org)
+        else:
+            read.append("apps")
+        if rules is None:
+            unreadable_orgs.append(org)
+        else:
+            meta["rules"] = rules
+            read.append("rules")
         for app in apps or []:
             slug = app.pop("app")
             nodes[f"app:{slug}"] = ("app", slug, {})
             edges.append((f"app:{slug}", "INSTALLED_ON", f"account:{org}", app))
     if unlisted:
         print(f"githubgraph: could not list the apps of {len(unlisted)} organizations: {', '.join(unlisted)}", file=sys.stderr)
+    if unreadable_orgs:
+        print(f"githubgraph: could not read rules for {len(unreadable_orgs)} organizations: {', '.join(unreadable_orgs)}", file=sys.stderr)
 
     # Do not hold a SQLite write lock while waiting for GitHub.
     conn = connect(db_path(args.db))
@@ -566,6 +592,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         ON e.snapshot_id = p.snapshot_id AND e.src = ? AND e.rel = 'ACCESSES'
         AND e.dst = 'repo:' || p.repo WHERE p.snapshot_id = ? ORDER BY p.repo""",
         (f"account:{viewer}", sid))
+    unchecked_secure = 0
     for row in rows:
         repo = row["repo"]
         owner = repo.split("/")[0]
@@ -574,6 +601,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 findings.append({"severity": "warn", "kind": "branch-protection-unknown", "repo": repo})
             elif not row["branch_protected"]:
                 findings.append({"severity": "warn", "kind": "public-no-branch-protection", "repo": repo})
+            if row["secure_total"] is None and row["code_scanning_open"] is None and row["dependabot_open"] is None:
+                unchecked_secure += 1
             sec = json.loads(row["secure_json"] or "{}")
             for feat, enabled in sorted(sec.items()):
                 if not enabled:
@@ -587,10 +616,31 @@ def cmd_audit(args: argparse.Namespace) -> int:
             if perm in ("ADMIN", "WRITE", "MAINTAIN"):
                 findings.append({"severity": "info", "kind": f"third-party-write:{perm.lower()}", "repo": repo})
 
+    if unchecked_secure:
+        findings.append({"severity": "warn", "kind": "security-not-scanned", "repos": unchecked_secure})
+
+    org_checks = (
+        ("two_factor_requirement_enabled", False, "org-no-2fa-required", "org-2fa-unknown"),
+        ("members_can_delete_repositories", True, "org-members-can-delete-repos", "org-delete-repos-unknown"),
+        ("members_can_change_repo_visibility", True, "org-members-can-change-visibility", "org-change-visibility-unknown"),
+    )
     for org, meta in conn.execute("SELECT label, meta FROM nodes WHERE snapshot_id = ? AND kind = 'account' ORDER BY label", (sid,)):
         meta = json.loads(meta)
-        if meta.get("org") and "apps" not in meta["read"]:
+        if not meta.get("org"):
+            continue
+        read = meta.get("read", ())
+        if "apps" not in read:
             findings.append({"severity": "info", "kind": "apps-unknown", "org": org})
+        rules = meta.get("rules")
+        if "rules" not in read or not isinstance(rules, dict):
+            findings.append({"severity": "info", "kind": "org-rules-unknown", "org": org})
+        else:
+            for key, bad_value, warn_kind, unknown_kind in org_checks:
+                val = rules.get(key)
+                if val is None:
+                    findings.append({"severity": "info", "kind": unknown_kind, "org": org})
+                elif val is bad_value:
+                    findings.append({"severity": "warn", "kind": warn_kind, "org": org})
     for src, dst, meta in conn.execute("SELECT src, dst, meta FROM edges WHERE snapshot_id = ? AND rel = 'INSTALLED_ON'"
                                        " ORDER BY dst, src", (sid,)):
         meta = json.loads(meta)
@@ -604,7 +654,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
     else:
         print(f"githubgraph audit: snapshot #{sid} ({snap['taken_at']}) — {len(findings)} finding(s)")
         for f in findings:
-            print(f"  [{f['severity']}] {f['kind']}: {f.get('repo') or ' on '.join(f[k] for k in ('app', 'org') if k in f)}")
+            if "repo" in f or "org" in f:
+                print(f"  [{f['severity']}] {f['kind']}: {f.get('repo') or ' on '.join(f[k] for k in ('app', 'org') if k in f)}")
+            else:
+                print(f"  [{f['severity']}] {f['kind']}: {f['repos']} active public repo(s) (run: githubgraph scan --with-secure)")
     return 1 if any(f["severity"] == "warn" for f in findings) else 0
 
 
