@@ -54,11 +54,11 @@ name: githubgraph
 kind: cli
 does: local graph of GitHub repositories, cross-repo references and account access; answers impact, diff and audit queries offline
 install: uv tool install githubgraph
-requires: Python >=3.10, GitHub CLI authenticated (gh auth login)
+requires: Python >=3.10; `scan` also needs GitHub CLI authenticated (gh auth login)
 network: only `scan`; every other command reads the local SQLite file
 commands: scan, impact, copies, hosts, stale, people, map, audit, lose, diff, posture
 json: impact, audit, posture accept --json
-exit_codes: 0 ok, 1 findings or changes, 2 invalid input
+exit_codes: 0 ok, 1 findings, changes or repo not in snapshot, 2 invalid input, missing snapshots or runtime error
 ```
 
 ## Use
