@@ -12,7 +12,11 @@
   <img src="https://img.shields.io/badge/python-3.10%2B-1b2540" alt="Python 3.10+">
 </p>
 
-Which repositories break if I change this one? Who works on them? Which permissions changed since yesterday? GitHubGraph records what the signed-in GitHub account can see, then answers those questions locally. It does not enumerate every collaborator or modify repository settings.
+# GitHubGraph
+
+GitHub dependency graph, permissions and access audit, from the terminal.
+
+GitHubGraph builds a local dependency graph of the repositories your GitHub account can see, then answers offline: which repositories break if I change this one? Who works on them? Which permissions changed since yesterday? It does not enumerate every collaborator or modify repository settings.
 
 ```console
 $ githubgraph impact team/ci-workflows
@@ -34,8 +38,27 @@ githubgraph diff: #2 -> #3 (+1 / -1 edges)
 Python 3.10+ and [GitHub CLI](https://cli.github.com/) are required for scans. No Python runtime dependencies.
 
 ```sh
-uv tool install githubgraph   # or: pipx install githubgraph
+uv tool install githubgraph   # or: pipx install githubgraph / pip install githubgraph
 gh auth status
+```
+
+## How it differs
+
+- `gh api`: same data, but you write the pagination, the reference parsing and the snapshot diff yourself.
+- SBOM tools (Syft, cdxgen): they inventory what a repository depends on; GitHubGraph follows references between repositories and records access.
+
+## For agents
+
+```yaml
+name: githubgraph
+kind: cli
+does: local graph of GitHub repositories, cross-repo references and account access; answers impact, diff and audit queries offline
+install: uv tool install githubgraph
+requires: Python >=3.10, GitHub CLI authenticated (gh auth login)
+network: only `scan`; every other command reads the local SQLite file
+commands: scan, impact, copies, hosts, stale, people, map, audit, lose, diff, posture
+json: impact, audit, posture accept --json
+exit_codes: 0 ok, 1 findings or changes, 2 invalid input
 ```
 
 ## Use
