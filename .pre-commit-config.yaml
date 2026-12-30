@@ -1,0 +1,8 @@
+repos:
+  - repo: local
+    hooks:
+      - id: betterleaks
+        name: betterleaks (scan staged changes for secrets)
+        entry: bash -c 'set -o pipefail; git diff --cached -U0 --no-color | betterleaks stdin --git-diff --redact --no-banner --exit-code 1'
+        language: system
+        pass_filenames: false
