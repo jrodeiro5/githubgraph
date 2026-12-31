@@ -97,6 +97,19 @@ class GraphTest(unittest.TestCase):
         findings = json.loads(self.cli('audit', '--json', status=1))['findings']
         self.assertEqual({f['kind'] for f in findings}, {'third-party-write:write', 'code-scanning-open:107'})
 
+    def test_administered_org_is_own(self):
+        for name, admin in (('own-org/app', True), ('client-org/site', False)):
+            org = name.split('/')[0]
+            self.repos.append({'id': org, 'nameWithOwner': name, 'isPrivate': True, 'viewerPermission': 'ADMIN',
+                               'owner': {'login': org, 'viewerCanAdminister': admin}})
+            self.links[org] = {}
+        self.cli('scan')
+        self.assertFalse(json.loads(self.cli('posture', 'own-org/app', '--json'))['third_party'])
+        self.assertTrue(json.loads(self.cli('posture', 'client-org/site', '--json'))['third_party'])
+        kinds = {(f['kind'], f.get('repo')) for f in json.loads(self.cli('audit', '--json', status=1))['findings']}
+        self.assertIn(('third-party-write:admin', 'client-org/site'), kinds)
+        self.assertNotIn(('third-party-write:admin', 'own-org/app'), kinds)
+
     @unittest.skipIf(os.name == 'nt', 'POSIX permissions')
     def test_database_is_private(self):
         self.cli('scan')

@@ -27,7 +27,7 @@ query($endCursor: String) {
       nodes {
         id
         nameWithOwner
-        owner { __typename login }
+        owner { __typename login ... on Organization { viewerCanAdminister } }
         isPrivate
         isArchived
         isFork
@@ -429,7 +429,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
         is_branch_protected = protected.get(nwo, False)
         vis = "private" if is_private else "public"
 
-        nodes[f"account:{owner}"] = ("account", owner, {"viewer": owner == viewer})
+        # own = the viewer, or an organization the viewer administers. Repository permission is
+        # not enough: a client can grant ADMIN on a single repository.
+        own = owner == viewer or bool((r.get("owner") or {}).get("viewerCanAdminister"))
+        nodes[f"account:{owner}"] = ("account", owner, {"viewer": owner == viewer, "own": own})
         nodes[f"repo:{nwo}"] = ("repo", nwo, {"visibility": vis, "archived": is_archived, "fork": is_fork})
         edges.append((f"account:{owner}", "OWNS", f"repo:{nwo}", {}))
         if viewer:
@@ -586,6 +589,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         return 2
     sid = snap["id"]
     viewer = snap["viewer"]
+    own = own_accounts(conn, snap)
     findings: list[dict] = []
 
     rows = conn.execute("""SELECT p.*, e.meta FROM repo_posture p LEFT JOIN edges e
@@ -611,7 +615,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 findings.append({"severity": "warn", "kind": f"code-scanning-open:{row['code_scanning_open']}", "repo": repo})
             if row["dependabot_open"] and row["dependabot_open"] > 0:
                 findings.append({"severity": "warn", "kind": f"dependabot-open:{row['dependabot_open']}", "repo": repo})
-        if viewer and owner != viewer and not row["archived"]:
+        if viewer and owner not in own and not row["archived"]:
             perm = json.loads(row["meta"] or "{}").get("permission", "UNKNOWN")
             if perm in ("ADMIN", "WRITE", "MAINTAIN"):
                 findings.append({"severity": "info", "kind": f"third-party-write:{perm.lower()}", "repo": repo})
@@ -908,6 +912,12 @@ def cmd_map(args: argparse.Namespace) -> int:
     return 0
 
 
+def own_accounts(conn: sqlite3.Connection, snap: sqlite3.Row) -> set[str]:
+    """The viewer plus the organizations they administer; older snapshots only know the viewer."""
+    rows = conn.execute("SELECT label, meta FROM nodes WHERE snapshot_id = ? AND kind = 'account'", (snap["id"],))
+    return {snap["viewer"]} | {r["label"] for r in rows if json.loads(r["meta"] or "{}").get("own")}
+
+
 def cmd_posture(args: argparse.Namespace) -> int:
     conn = connect(db_path(args.db))
     snap = latest_snapshot(conn)
@@ -926,7 +936,7 @@ def cmd_posture(args: argparse.Namespace) -> int:
         "taken_at": snap["taken_at"],
         "repo": row["repo"],
         "owner": row["repo"].split("/")[0],
-        "third_party": row["repo"].split("/")[0] != snap["viewer"],
+        "third_party": row["repo"].split("/")[0] not in own_accounts(conn, snap),
         "visibility": row["visibility"],
         "archived": bool(row["archived"]),
         "fork": bool(row["fork"]),
