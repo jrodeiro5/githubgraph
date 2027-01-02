@@ -6,13 +6,11 @@
 </p>
 
 <p align="center">
-  <a href="https://pypi.org/project/githubgraph/"><img src="https://img.shields.io/pypi/v/githubgraph?color=2da44e" alt="PyPI version"></a>
-  <a href="https://github.com/jrodeiro5/githubgraph/actions/workflows/ci.yml"><img src="https://github.com/jrodeiro5/githubgraph/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://pypi.org/project/githubgraph/"><img src="https://img.shields.io/pypi/v/githubgraph?color=1a7f37" alt="PyPI version"></a>
+  <a href="https://github.com/jrodeiro5/githubgraph/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/jrodeiro5/githubgraph/ci.yml?color=1b2540&label=CI" alt="CI"></a>
   <a href="https://github.com/jrodeiro5/githubgraph/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-1b2540" alt="MIT license"></a>
   <img src="https://img.shields.io/badge/python-3.10%2B-1b2540" alt="Python 3.10+">
 </p>
-
-# GitHubGraph
 
 GitHub dependency graph, permissions and access audit, from the terminal.
 
@@ -31,7 +29,7 @@ githubgraph diff: #2 -> #3 (+1 / -1 edges)
   + account:reader -[ACCESSES]-> repo:team/project (READ)
 ```
 
-> Unofficial. Not affiliated with or endorsed by GitHub.
+**Unofficial.** Not affiliated with or endorsed by GitHub.
 
 ## Install
 
